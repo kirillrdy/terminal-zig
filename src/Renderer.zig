@@ -8,7 +8,9 @@ const Buffer = @import("wayland.zig").Buffer;
 const Library = @import("font/Library.zig");
 const Screen = @import("Screen.zig");
 const Selection = @import("Selection.zig");
+const Tab = @import("Tab.zig");
 const Terminal = @import("Terminal.zig");
+const unicode = @import("unicode.zig");
 const Cell = Screen.Cell;
 
 const Renderer = @This();
@@ -17,12 +19,17 @@ gpa: Allocator,
 library: *Library,
 /// In pixels.
 padding: usize = 0,
+/// Of the tabs above the terminal, or 0 to hide them.
+bar_height: usize = 0,
+bar: std.ArrayList(Cell) = .empty,
 /// Hashes of what the window shows now.
 shown: std.ArrayList(u64) = .empty,
 
 pub const View = struct {
     focused: bool,
     selection: ?Selection.Range,
+    tabs: []const *Tab,
+    active: usize,
 };
 
 const Cursor = struct {
@@ -40,6 +47,7 @@ const RowState = extern struct {
 
 pub fn deinit(r: *Renderer) void {
     r.shown.deinit(r.gpa);
+    r.bar.deinit(r.gpa);
 }
 
 /// Returns the first and last row of pixels to update, or null if there is
@@ -49,28 +57,41 @@ pub fn draw(r: *Renderer, t: *Terminal, b: *Buffer, view: View) !?[2]usize {
     const screen = t.screen();
     const count = screen.lines.len;
 
-    const looks = .{ t.colors, t.modes.reverse_screen, metrics, r.padding, b.width, b.height, screen.cols, count };
+    const looks = .{ t.colors, t.modes.reverse_screen, metrics, r.padding, r.bar_height, view.tabs[view.active].id, b.width, b.height, screen.cols, count };
     var hasher: std.hash.Wyhash = .init(0);
     std.hash.autoHashStrat(&hasher, looks, .Deep);
     const seed = hasher.final();
 
-    // The first hash is for the margins.
-    if (b.rows.items.len != count + 1 or b.rows.items[0] != seed) {
-        try b.rows.resize(r.gpa, count + 1);
+    // The first hash is for the margins, and the second for the tabs.
+    if (b.rows.items.len != count + 2 or b.rows.items[0] != seed) {
+        try b.rows.resize(r.gpa, count + 2);
         @memset(b.rows.items, 0);
         b.rows.items[0] = seed;
         @memset(b.pixels(), if (t.modes.reverse_screen) t.colors.fg else t.colors.bg);
     }
     var top: usize = std.math.maxInt(usize);
     var bottom: usize = 0;
-    if (r.shown.items.len != count + 1 or r.shown.items[0] != seed) {
-        try r.shown.resize(r.gpa, count + 1);
+    if (r.shown.items.len != count + 2 or r.shown.items[0] != seed) {
+        try r.shown.resize(r.gpa, count + 2);
         @memset(r.shown.items, 0);
         r.shown.items[0] = seed;
         top = 0;
         bottom = b.height;
     }
 
+    if (r.bar_height > 0) {
+        try r.layOutBar(t, view, screen.cols);
+        const hash = std.hash.Wyhash.hash(seed, std.mem.sliceAsBytes(r.bar.items));
+        if (b.rows.items[1] != hash) {
+            try r.drawBar(t, b, view);
+            b.rows.items[1] = hash;
+        }
+        if (r.shown.items[1] != hash) {
+            r.shown.items[1] = hash;
+            top = 0;
+            bottom = @max(bottom, r.bar_height);
+        }
+    }
     for (0..count) |y| {
         const row = t.visibleRow(y);
         const cursor = cursorIn(t, y, view.focused);
@@ -85,19 +106,89 @@ pub fn draw(r: *Renderer, t: *Terminal, b: *Buffer, view: View) !?[2]usize {
         h.update(std.mem.sliceAsBytes(row.cells));
         const hash = h.final();
 
-        const start = r.padding + y * metrics.height;
-        if (b.rows.items[y + 1] != hash) {
+        const start = r.bar_height + r.padding + y * metrics.height;
+        if (b.rows.items[y + 2] != hash) {
             try r.drawRow(t, b, row.cells, start, cursor, selected);
-            b.rows.items[y + 1] = hash;
+            b.rows.items[y + 2] = hash;
         }
-        if (r.shown.items[y + 1] != hash) {
-            r.shown.items[y + 1] = hash;
+        if (r.shown.items[y + 2] != hash) {
+            r.shown.items[y + 2] = hash;
             top = @min(top, start);
             bottom = @max(bottom, start + metrics.height);
         }
     }
     bottom = @min(bottom, b.height);
     return if (top < bottom) .{ top, bottom } else null;
+}
+
+/// The first column of a tab, all of which are equally wide.
+fn tabStart(i: usize, cols: usize, count: usize) usize {
+    return i * cols / count;
+}
+
+pub fn tabAt(x: usize, cols: usize, count: usize) usize {
+    var i = count - 1;
+    while (tabStart(i, cols, count) > x) i -= 1;
+    return i;
+}
+
+fn barColor(t: *const Terminal) u24 {
+    return mix(t.colors.bg, t.colors.fg, 36);
+}
+
+/// Puts the titles into a row of cells.
+fn layOutBar(r: *Renderer, t: *const Terminal, view: View, cols: usize) !void {
+    try r.bar.resize(r.gpa, cols);
+    for (view.tabs, 0..) |tab, i| {
+        const active = i == view.active;
+        const style: Screen.Style = .{
+            .fg = .{ .kind = .rgb, .value = t.colors.fg },
+            .bg = .{ .kind = .rgb, .value = if (active) t.colors.bg else barColor(t) },
+            .bold = active,
+            .dim = !active,
+        };
+        const cells = r.bar.items[tabStart(i, cols, view.tabs.len)..tabStart(i + 1, cols, view.tabs.len)];
+        @memset(cells, .{ .style = style });
+        if (cells.len < 3) continue;
+        layOutTitle(cells[1 .. cells.len - 1], tab.terminal.title.items, style);
+    }
+}
+
+/// In the middle, or cut off with an ellipsis.
+fn layOutTitle(cells: []Cell, title: []const u8, style: Screen.Style) void {
+    const view = std.unicode.Utf8View.init(title) catch return;
+    var total: usize = 0;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| total += widthInTitle(cp);
+    const room = if (total > cells.len) cells.len - 1 else cells.len;
+    var x = (cells.len -| total) / 2;
+    it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        const width = widthInTitle(cp);
+        if (width == 0) continue;
+        if (x + width > room) break;
+        cells[x] = .{ .cp = cp, .width = if (width == 2) .wide else .narrow, .style = style };
+        if (width == 2) cells[x + 1] = .{ .width = .tail, .style = style };
+        x += width;
+    }
+    if (total > cells.len) cells[x] = .{ .cp = '…', .style = style };
+}
+
+fn widthInTitle(cp: u21) usize {
+    return if (cp < 0x20 or cp >= 0x7F and cp < 0xA0) 0 else unicode.width(cp);
+}
+
+fn drawBar(r: *Renderer, t: *Terminal, b: *Buffer, view: View) !void {
+    const metrics = r.library.metrics;
+    const canvas: Canvas = .{ .pixels = b.pixels(), .width = b.width, .top = 0, .bottom = @min(r.bar_height, b.height) };
+    canvas.fill(0, 0, b.width, r.bar_height, barColor(t));
+    const cols = r.bar.items.len;
+    // The outer tabs reach the edges of the window.
+    const last = view.active + 1 == view.tabs.len;
+    const left = if (view.active == 0) 0 else r.padding + tabStart(view.active, cols, view.tabs.len) * metrics.width;
+    const right = if (last) b.width else r.padding + tabStart(view.active + 1, cols, view.tabs.len) * metrics.width;
+    canvas.fill(left, 0, right, r.bar_height, t.colors.bg);
+    try r.drawRow(t, b, r.bar.items, r.padding / 2, null, .{ 0, 0 });
 }
 
 fn cursorIn(t: *Terminal, y: usize, focused: bool) ?Cursor {
@@ -164,7 +255,7 @@ fn drawRow(r: *Renderer, t: *Terminal, b: *Buffer, cells: []const Cell, top: usi
         if (cell.cp > ' ' and !style.hidden) {
             const glyph = try r.library.glyph(.{
                 .cp = cell.cp,
-                .cluster = cell.cluster,
+                .cluster = if (cell.cluster == 0) 0 else @truncate(std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(t.cluster(cell.cluster)))),
                 .bold = style.bold,
                 .italic = style.italic,
                 .wide = cell.width == .wide,
@@ -287,6 +378,26 @@ fn over(under: u24, p: [4]u8) u24 {
         out |= @as(u24, @as(u8, @truncate(covered >> shift)) +| p[i]) << shift;
     }
     return out;
+}
+
+test layOutTitle {
+    for ([_]struct { []const u8, []const u21 }{
+        .{ "ab", &.{ 0, 'a', 'b', 0, 0 } },
+        .{ "abcde", &.{ 'a', 'b', 'c', 'd', 'e' } },
+        .{ "abcdef", &.{ 'a', 'b', 'c', 'd', '…' } },
+        .{ "a漢字b", &.{ 'a', '漢', 0, '…', 0 } },
+    }) |case| {
+        var cells: [5]Cell = @splat(.{});
+        layOutTitle(&cells, case[0], .{});
+        for (cells, case[1]) |cell, cp| try std.testing.expectEqual(cp, cell.cp);
+    }
+}
+
+test tabAt {
+    for ([_]usize{ 1, 2, 3, 7, 30 }) |count| for (0..20) |x| {
+        const i = tabAt(x, 20, count);
+        try std.testing.expect(x >= tabStart(i, 20, count) and x < tabStart(i + 1, 20, count));
+    };
 }
 
 test mix {

@@ -50,11 +50,11 @@ pub const Metrics = struct {
 /// Something to draw in one cell, or two when `wide`.
 pub const Character = packed struct(u64) {
     cp: u21,
-    cluster: u16 = 0,
+    /// A hash of the characters which combine with it.
+    cluster: u40 = 0,
     bold: bool = false,
     italic: bool = false,
     wide: bool = false,
-    _: u24 = 0,
 };
 
 pub const Glyph = struct {

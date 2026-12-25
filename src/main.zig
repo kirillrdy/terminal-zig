@@ -40,10 +40,8 @@ pub fn main(init: std.process.Init) !void {
             return;
         } else std.process.fatal("unknown option {s}\n{s}", .{ arg, usage });
     }
-    if (argv.items.len == 0) {
-        const shell = init.environ_map.get("SHELL") orelse "/bin/sh";
-        try argv.append(arena, try arena.dupeSentinel(u8, shell, 0));
-    }
+    const shell = try arena.dupeSentinel(u8, init.environ_map.get("SHELL") orelse "/bin/sh", 0);
+    if (argv.items.len == 0) try argv.append(arena, shell);
 
     var library = Library.init(init.gpa, init.io, init.environ_map, font) catch |err| switch (err) {
         error.FontNotFound => std.process.fatal("cannot find the font {s}", .{font orelse "of any fixed width"}),
@@ -52,6 +50,7 @@ pub fn main(init: std.process.Init) !void {
     defer library.deinit();
     App.run(init, &library, .{
         .argv = argv.items,
+        .shell = shell,
         .font_size = font_size,
         .own_argv = try own_argv.toOwnedSliceSentinel(arena, null),
     }) catch |err| switch (err) {

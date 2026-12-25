@@ -11,39 +11,45 @@ const Library = @import("font/Library.zig");
 const Pty = @import("Pty.zig");
 const Renderer = @import("Renderer.zig");
 const Selection = @import("Selection.zig");
-const Terminal = @import("Terminal.zig");
+const Tab = @import("Tab.zig");
 const wayland = @import("wayland.zig");
 
 const App = @This();
 
 gpa: Allocator,
 environ: std.process.Environ,
+environ_map: *const std.process.Environ.Map,
+/// What new tabs run.
+shell: [:0]const u8,
 /// To start another terminal like this one.
 own_argv: [:null]?[*:0]const u8,
 window: *wayland.Window,
 library: *Library,
-terminal: Terminal,
 renderer: Renderer,
-pty: Pty,
+tabs: std.ArrayList(*Tab) = .empty,
+active: usize = 0,
+next_tab_id: u64 = 0,
 font_size: f32,
 running: bool = true,
 focused: bool = false,
 /// Something may look different than what the window shows.
 dirty: bool = true,
-/// When the program started to hold back its output.
-synchronized_since: ?u64 = null,
+polls: std.ArrayList(posix.pollfd) = .empty,
 
-/// What the program has yet to read.
-to_program: std.ArrayList(u8) = .empty,
 /// Text on its way from another program.
-pasting: ?struct { fd: posix.fd_t, text: std.ArrayList(u8) = .empty } = null,
+pasting: ?struct { fd: posix.fd_t, tab: *Tab, text: std.ArrayList(u8) = .empty } = null,
 /// Text on its way to other programs.
 sending: std.ArrayList(Transfer) = .empty,
 
+keymap: ?Keymap = null,
+modifiers: Keymap.Modifiers = .{},
+layout: u32 = 0,
 repeat: ?struct { code: u32, at: u64 } = null,
-selection: ?Selection = null,
 selecting: bool = false,
+/// Where the pointer is in the window, and the cell there.
+pointer_at: struct { x: f32 = 0, y: f32 = 0 } = .{},
 pointer: struct { x: usize = 0, y: usize = 0 } = .{},
+pointer_on_bar: bool = false,
 /// Which button the program knows to be held, or 3 for none.
 held: u8 = 3,
 last_click: struct { at: u64 = 0, x: usize = 0, y: usize = 0, count: u8 = 0 } = .{},
@@ -58,6 +64,7 @@ const max_paste = 64 << 20;
 
 pub const Options = struct {
     argv: []const [:0]const u8,
+    shell: [:0]const u8,
     font_size: f32,
     own_argv: [:null]?[*:0]const u8,
 };
@@ -81,26 +88,25 @@ pub fn run(init: std.process.Init, library: *Library, options: Options) !void {
     var app: App = .{
         .gpa = gpa,
         .environ = init.minimal.environ,
+        .environ_map = init.environ_map,
+        .shell = options.shell,
         .own_argv = options.own_argv,
         .window = window,
         .library = library,
-        .terminal = undefined,
         .renderer = .{ .gpa = gpa, .library = library },
-        .pty = undefined,
         .font_size = options.font_size,
     };
-    const size = app.gridSize();
-    app.terminal = try .init(gpa, size[0], size[1]);
-    defer app.terminal.deinit();
-    app.pty = try .spawn(init.arena.allocator(), options.argv, init.environ_map, size[0], size[1]);
     defer app.deinit();
+    try app.openTab(options.argv);
     while (app.running) try app.turn();
 }
 
 fn deinit(app: *App) void {
-    app.pty.deinit();
+    for (app.tabs.items) |t| t.destroy();
+    app.tabs.deinit(app.gpa);
+    app.polls.deinit(app.gpa);
     app.renderer.deinit();
-    app.to_program.deinit(app.gpa);
+    if (app.keymap) |*k| k.deinit();
     if (app.pasting) |*p| {
         _ = linux.close(p.fd);
         p.text.deinit(app.gpa);
@@ -124,59 +130,138 @@ fn gridSize(app: *App) [2]usize {
     const scale = app.window.scale;
     app.library.setSize(pixelsFromPoints(app.font_size, scale));
     app.renderer.padding = config.padding * scale / 120;
+    app.renderer.bar_height = if (app.tabs.items.len > 1) app.library.metrics.height + app.renderer.padding else 0;
     const width, const height = app.window.pixelSize();
     const metrics = app.library.metrics;
     return .{
         @max(2, (width -| 2 * app.renderer.padding) / metrics.width),
-        @max(1, (height -| 2 * app.renderer.padding) / metrics.height),
+        @max(1, (height -| 2 * app.renderer.padding -| app.renderer.bar_height) / metrics.height),
     };
 }
 
 fn resize(app: *App) !void {
-    const cols, const rows = app.gridSize();
+    const size = app.gridSize();
+    const metrics = app.library.metrics;
+    for (app.tabs.items) |t| try t.resize(size, .{ metrics.width, metrics.height });
+    if (app.tab().selection == null) app.selecting = false;
+    _ = app.locatePointer();
     app.dirty = true;
-    if (cols == app.terminal.primary.cols and rows == app.terminal.primary.lines.len) return;
-    try app.terminal.resize(cols, rows);
-    app.pty.resize(cols, rows, cols * app.library.metrics.width, rows * app.library.metrics.height);
-    app.selection = null;
+}
+
+// Tabs
+
+fn tab(app: *const App) *Tab {
+    return app.tabs.items[app.active];
+}
+
+/// Opens a tab after the current one, and changes to it.
+fn openTab(app: *App, argv: []const [:0]const u8) !void {
+    Pty.reap();
+    const first = app.tabs.items.len == 0;
+    try app.tabs.ensureUnusedCapacity(app.gpa, 1);
+    const new: *Tab = try .create(app.gpa, app.next_tab_id, argv, app.environ_map, app.gridSize(), if (first) null else app.tab());
+    app.next_tab_id += 1;
+    if (!first) try app.leaveTab();
+    app.active = if (first) 0 else app.active + 1;
+    app.tabs.insertAssumeCapacity(app.active, new);
+    try app.enterTab();
+}
+
+fn changeTab(app: *App, to: usize) !void {
+    if (to == app.active) return;
+    try app.leaveTab();
+    app.active = to;
+    try app.enterTab();
+}
+
+fn leaveTab(app: *App) !void {
     app.selecting = false;
+    app.held = 3;
+    app.scroll_rest = 0;
+    if (app.focused) try app.tab().reportFocus(false);
+}
+
+fn enterTab(app: *App) !void {
+    // The bar may have appeared or gone.
+    try app.resize();
+    try app.window.setTitle(app.tab().terminal.title.items);
+    if (app.focused) try app.tab().reportFocus(true);
+}
+
+fn closeEndedTabs(app: *App) !void {
+    var i = app.tabs.items.len;
+    while (i > 0) {
+        i -= 1;
+        const old = app.tabs.items[i];
+        if (!old.ended) continue;
+        if (app.pasting) |*p| if (p.tab == old) app.endPaste();
+        _ = app.tabs.orderedRemove(i);
+        old.destroy();
+        Pty.reap();
+        if (app.tabs.items.len == 0) {
+            app.running = false;
+            return;
+        }
+        if (i < app.active) {
+            app.active -= 1;
+            try app.resize();
+        } else if (i == app.active) {
+            app.active = @min(i, app.tabs.items.len - 1);
+            app.selecting = false;
+            app.held = 3;
+            app.repeat = null;
+            try app.enterTab();
+        } else try app.resize();
+    }
 }
 
 /// Waits for something to happen, and deals with it.
 fn turn(app: *App) !void {
     try app.window.flush();
 
-    const max_sending = 8;
-    var polls: [4 + max_sending]posix.pollfd = undefined;
+    const first_tab = 2;
+    const tab_count = app.tabs.items.len;
+    const first_sending = first_tab + 2 * tab_count;
+    const sending = app.sending.items.len;
+    try app.polls.resize(app.gpa, first_sending + sending);
+    const polls = app.polls.items;
     polls[0] = .{ .fd = app.window.fd, .events = posix.POLL.IN };
-    polls[1] = .{ .fd = app.pty.fd, .events = posix.POLL.IN | @as(i16, if (app.to_program.items.len > 0) posix.POLL.OUT else 0) };
-    polls[2] = .{ .fd = app.pty.pid_fd, .events = posix.POLL.IN };
-    polls[3] = .{ .fd = if (app.pasting) |p| p.fd else -1, .events = posix.POLL.IN };
-    const sending = @min(app.sending.items.len, max_sending);
-    for (polls[4..][0..sending], app.sending.items[0..sending]) |*p, t| p.* = .{ .fd = t.fd, .events = posix.POLL.OUT };
-    _ = try posix.poll(polls[0 .. 4 + sending], app.timeout());
+    polls[1] = .{ .fd = if (app.pasting) |p| p.fd else -1, .events = posix.POLL.IN };
+    for (app.tabs.items, 0..) |t, i| {
+        const out: i16 = if (t.to_program.items.len > 0) posix.POLL.OUT else 0;
+        polls[first_tab + 2 * i] = .{ .fd = t.pty.fd, .events = posix.POLL.IN | out };
+        polls[first_tab + 2 * i + 1] = .{ .fd = t.pty.pid_fd, .events = posix.POLL.IN };
+    }
+    for (polls[first_sending..], app.sending.items) |*p, t| p.* = .{ .fd = t.fd, .events = posix.POLL.OUT };
+    _ = try posix.poll(polls, app.timeout());
 
-    if (polls[0].revents != 0) try app.window.receive();
-    // Handling an event can start transfers, but these are all at the end.
-    for (app.window.events.items) |event| try app.handle(event);
-    app.window.events.clearRetainingCapacity();
-
-    if (app.repeat) |*r| if (now() >= r.at) {
-        r.at = @max(r.at + std.time.ns_per_s / app.window.repeat_rate, now());
-        try app.key(r.code, .repeat);
-    };
-    if (polls[3].revents != 0) try app.continuePaste();
-    if (polls[1].revents & posix.POLL.OUT != 0) try app.writeToProgram();
-    if (polls[1].revents & ~@as(i16, posix.POLL.OUT) != 0) try app.readFromProgram();
-    if (polls[2].revents != 0) {
-        try app.readFromProgram();
-        app.running = false;
+    // Programs and transfers come before events, which can add to both.
+    for (app.tabs.items[0..tab_count], 0..) |t, i| {
+        const pty = polls[first_tab + 2 * i].revents;
+        if (pty & posix.POLL.OUT != 0) t.flush();
+        const program_ended = polls[first_tab + 2 * i + 1].revents != 0;
+        if (pty & ~@as(i16, posix.POLL.OUT) != 0 or program_ended) try app.readFromProgram(t);
+        if (program_ended) t.ended = true;
     }
     var i = sending;
     while (i > 0) {
         i -= 1;
-        if (polls[4 + i].revents != 0) app.continueTransfer(i);
+        if (polls[first_sending + i].revents != 0) app.continueTransfer(i);
     }
+    if (polls[1].revents != 0) try app.continuePaste();
+
+    if (polls[0].revents != 0) try app.window.receive();
+    while (app.window.events.items.len > 0 and app.running) {
+        try app.handle(app.window.events.orderedRemove(0));
+        // The next key is for the tab which is then shown.
+        try app.closeEndedTabs();
+    }
+    if (!app.running) return;
+    if (app.repeat) |*r| if (now() >= r.at) {
+        r.at = @max(r.at + std.time.ns_per_s / app.window.repeat_rate, now());
+        try app.key(r.code, .repeat);
+    };
+    try app.closeEndedTabs();
     try app.draw();
 }
 
@@ -184,7 +269,7 @@ fn turn(app: *App) !void {
 fn timeout(app: *const App) i32 {
     var at: u64 = std.math.maxInt(u64);
     if (app.repeat) |r| at = r.at;
-    if (app.synchronized_since) |s| if (app.dirty) {
+    if (app.tab().synchronized_since) |s| if (app.dirty) {
         at = @min(at, s + synchronized_limit);
     };
     if (at == std.math.maxInt(u64)) return -1;
@@ -193,47 +278,54 @@ fn timeout(app: *const App) i32 {
 
 fn draw(app: *App) !void {
     if (!app.dirty or !app.running) return;
-    if (app.synchronized_since) |s| if (now() < s + synchronized_limit) return;
+    if (app.tab().synchronized_since) |s| if (now() < s + synchronized_limit) return;
     const buffer = (try app.window.acquire()) orelse return;
-    const selection = if (app.selection) |s| s.range(app.terminal.screen()) else null;
-    const view: Renderer.View = .{ .focused = app.focused, .selection = selection };
-    if (try app.renderer.draw(&app.terminal, buffer, view)) |area| try app.window.present(buffer, area[0], area[1]);
+    const t = app.tab();
+    const view: Renderer.View = .{
+        .focused = app.focused,
+        .selection = if (t.selection) |s| s.range(t.terminal.screen()) else null,
+        .tabs = app.tabs.items,
+        .active = app.active,
+    };
+    if (try app.renderer.draw(&t.terminal, buffer, view)) |area| try app.window.present(buffer, area[0], area[1]);
     app.dirty = false;
 }
 
 // The program
 
-fn readFromProgram(app: *App) !void {
+fn readFromProgram(app: *App, from: *Tab) !void {
     var buf: [64 * 1024]u8 = undefined;
     // Go on for a while when there is much to read, but not forever.
     const start = now();
     while (now() - start < 8 * ns_per_ms) {
-        const rc = linux.read(app.pty.fd, &buf, buf.len);
+        const rc = linux.read(from.pty.fd, &buf, buf.len);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
             .INTR => continue,
             .AGAIN => break,
             // All programs have closed the terminal.
             else => {
-                app.running = false;
+                from.ended = true;
                 break;
             },
         }
         if (rc == 0) break;
-        try app.terminal.feed(buf[0..rc]);
-        app.dirty = true;
+        try from.terminal.feed(buf[0..rc]);
+        if (from == app.tab()) app.dirty = true;
     }
 
-    const t = &app.terminal;
-    if (!t.modes.synchronized) app.synchronized_since = null else if (app.synchronized_since == null) app.synchronized_since = start;
+    const t = &from.terminal;
+    if (!t.modes.synchronized) from.synchronized_since = null else if (from.synchronized_since == null) from.synchronized_since = start;
     if (t.reply.items.len > 0) {
-        try app.to_program.appendSlice(app.gpa, t.reply.items);
+        try from.to_program.appendSlice(app.gpa, t.reply.items);
         t.reply.clearRetainingCapacity();
-        try app.writeToProgram();
+        from.flush();
     }
     if (t.title_changed) {
         t.title_changed = false;
-        try app.window.setTitle(t.title.items);
+        if (from == app.tab()) try app.window.setTitle(t.title.items);
+        // It is in the bar too.
+        app.dirty = true;
     }
     if (t.copied) |c| {
         defer {
@@ -242,20 +334,6 @@ fn readFromProgram(app: *App) !void {
         }
         try app.window.copy(if (c.primary) .primary else .clipboard, c.text);
     }
-}
-
-fn writeToProgram(app: *App) !void {
-    const text = app.to_program.items;
-    var sent: usize = 0;
-    while (sent < text.len) {
-        const rc = linux.write(app.pty.fd, text[sent..].ptr, text.len - sent);
-        switch (linux.errno(rc)) {
-            .SUCCESS => sent += rc,
-            .INTR => {},
-            else => break,
-        }
-    }
-    app.to_program.replaceRangeAssumeCapacity(0, sent, &.{});
 }
 
 // Events
@@ -269,10 +347,15 @@ fn handle(app: *App, event: wayland.Event) !void {
             app.focused = focused;
             app.dirty = true;
             app.repeat = null;
-            if (app.terminal.modes.focus_events) {
-                try app.to_program.appendSlice(app.gpa, if (focused) "\x1b[I" else "\x1b[O");
-                try app.writeToProgram();
-            }
+            try app.tab().reportFocus(focused);
+        },
+        .keymap => |new| {
+            if (app.keymap) |*old| old.deinit();
+            app.keymap = new;
+        },
+        .modifiers => |m| {
+            app.modifiers = m.active;
+            app.layout = m.layout;
         },
         .key => |k| {
             if (k.pressed) {
@@ -297,39 +380,41 @@ fn handle(app: *App, event: wayland.Event) !void {
 }
 
 fn symbolOf(app: *App, code: u32) ?Keymap.Pressed {
-    const keymap = &(app.window.keymap orelse return null);
-    return keymap.press(code, app.window.modifiers, app.window.layout);
+    const keymap = &(app.keymap orelse return null);
+    return keymap.press(code, app.modifiers, app.layout);
 }
 
 fn key(app: *App, code: u32, event: @FieldType(input.Key, "event")) !void {
     const pressed = app.symbolOf(code) orelse return;
-    const latin = app.window.keymap.?.latin(code);
-    const modifiers = app.window.modifiers;
+    const latin = app.keymap.?.latin(code);
+    const modifiers = app.modifiers;
     if (event != .release and try app.shortcut(pressed.symbol, latin, modifiers)) return;
 
-    const before = app.to_program.items.len;
-    try input.encodeKey(app.gpa, &app.to_program, .{
+    const t = app.tab();
+    const before = t.to_program.items.len;
+    try input.encodeKey(app.gpa, &t.to_program, .{
         .symbol = pressed.symbol,
         .base = pressed.base,
         .shifted = pressed.shifted,
         .latin = latin,
         .modifiers = modifiers,
         .event = event,
-    }, app.terminal.keyboardFlags(), app.terminal.modes.application_cursor);
-    if (app.to_program.items.len == before) return;
-    if (event != .release and !pressed.symbol.isModifier()) app.returnToPrompt();
-    try app.writeToProgram();
+    }, t.terminal.keyboardFlags(), t.terminal.modes.application_cursor);
+    if (t.to_program.items.len == before) return;
+    if (event != .release and !pressed.symbol.isModifier()) app.returnToPrompt(t);
+    t.flush();
 }
 
-fn returnToPrompt(app: *App) void {
-    if (app.terminal.scrolled == 0 and app.selection == null) return;
-    app.terminal.scrolled = 0;
-    app.selection = null;
+fn returnToPrompt(app: *App, t: *Tab) void {
+    if (t.terminal.scrolled == 0 and t.selection == null) return;
+    t.terminal.scrolled = 0;
+    t.selection = null;
     app.dirty = true;
 }
 
 /// Returns whether the key was for the terminal itself.
 fn shortcut(app: *App, symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifiers) !bool {
+    if (try app.tabShortcut(symbol, latin, m)) return true;
     if (m.alt or m.super) return false;
     if (m.control) switch (latin orelse symbol.character() orelse 0) {
         '=', '+' => try app.zoom(app.font_size + 1),
@@ -338,21 +423,58 @@ fn shortcut(app: *App, symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifiers) 
         '0' => if (!m.shift) try app.zoom(config.font_size) else return false,
         'c' => if (m.shift) try app.copySelection(.clipboard) else return false,
         'v' => if (m.shift) try app.paste(.clipboard) else return false,
-        'n' => if (m.shift) app.pty.spawnTerminal(app.own_argv, app.environ) else return false,
+        'n' => if (m.shift) app.tab().pty.spawnTerminal(app.own_argv, app.environ) else return false,
         else => return false,
     } else if (m.shift) {
-        const page: isize = @intCast(app.terminal.primary.lines.len);
+        const page: isize = @intCast(app.tab().terminal.primary.lines.len);
         switch (symbol) {
-            .page_up => app.terminal.scrollView(page - 1),
-            .page_down => app.terminal.scrollView(1 - page),
-            .home => app.terminal.scrollView(std.math.maxInt(isize)),
-            .end => app.terminal.scrollView(-std.math.maxInt(isize)),
+            .page_up => app.tab().terminal.scrollView(page - 1),
+            .page_down => app.tab().terminal.scrollView(1 - page),
+            .home => app.tab().terminal.scrollView(std.math.maxInt(isize)),
+            .end => app.tab().terminal.scrollView(-std.math.maxInt(isize)),
             .insert => try app.paste(.primary),
             else => return false,
         }
         app.dirty = true;
     } else return false;
     return true;
+}
+
+/// Keys which change tabs are left to the program while there is only one.
+fn tabShortcut(app: *App, symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifiers) !bool {
+    if (m.super) return false;
+    const count = app.tabs.items.len;
+    if (m.control and !m.alt) {
+        if (m.shift) switch (latin orelse 0) {
+            't' => {
+                try app.openTab(&.{app.shell});
+                return true;
+            },
+            'w' => {
+                app.tab().ended = true;
+                return true;
+            },
+            else => {},
+        };
+        if (count == 1) return false;
+        const back = switch (symbol) {
+            .tab => m.shift,
+            .page_up => true,
+            .page_down => false,
+            else => return false,
+        };
+        try app.changeTab((app.active + if (back) count - 1 else 1) % count);
+        return true;
+    }
+    if (m.alt and !m.control and !m.shift and count > 1) {
+        const digit = latin orelse return false;
+        if (digit < '1' or digit > '9') return false;
+        const to = if (digit == '9') count - 1 else digit - '1';
+        if (to >= count) return false;
+        try app.changeTab(to);
+        return true;
+    }
+    return false;
 }
 
 fn zoom(app: *App, size: f32) !void {
@@ -362,40 +484,52 @@ fn zoom(app: *App, size: f32) !void {
 
 // The mouse
 
-fn movePointer(app: *App, x: f32, y: f32) !void {
+/// Finds the cell at the pointer, which also changes when the bar comes or goes. Returns
+/// -1 if the pointer is above the lines of the terminal, and 1 if below.
+fn locatePointer(app: *App) i2 {
     const metrics = app.library.metrics;
     const scale = @as(f32, @floatFromInt(app.window.scale)) / 120;
     const padding: f32 = @floatFromInt(app.renderer.padding);
-    const column = @floor((x * scale - padding) / @as(f32, @floatFromInt(metrics.width)));
-    const line = @floor((y * scale - padding) / @as(f32, @floatFromInt(metrics.height)));
-    const last_line: f32 = @floatFromInt(app.terminal.primary.lines.len - 1);
-    const last_column: f32 = @floatFromInt(app.terminal.primary.cols - 1);
-    const old = app.pointer;
+    const bar: f32 = @floatFromInt(app.renderer.bar_height);
+    const column = @floor((app.pointer_at.x * scale - padding) / @as(f32, @floatFromInt(metrics.width)));
+    const line = @floor((app.pointer_at.y * scale - padding - bar) / @as(f32, @floatFromInt(metrics.height)));
+    const last_line: f32 = @floatFromInt(app.tab().terminal.primary.lines.len - 1);
+    const last_column: f32 = @floatFromInt(app.tab().terminal.primary.cols - 1);
     app.pointer = .{
         .x = @intFromFloat(std.math.clamp(column, 0, last_column)),
         .y = @intFromFloat(std.math.clamp(line, 0, last_line)),
     };
+    app.pointer_on_bar = app.pointer_at.y * scale < bar;
+    return if (line < 0) -1 else if (line > last_line) 1 else 0;
+}
+
+fn movePointer(app: *App, x: f32, y: f32) !void {
+    const old = app.pointer;
+    app.pointer_at = .{ .x = x, .y = y };
+    const outside = app.locatePointer();
     if (app.selecting) {
-        if (line < 0) app.terminal.scrollView(1);
-        if (line > last_line) app.terminal.scrollView(-1);
-        app.selection.?.head = app.pointedAt();
+        if (outside < 0) app.tab().terminal.scrollView(1);
+        if (outside > 0) app.tab().terminal.scrollView(-1);
+        app.tab().selection.?.head = app.pointedAt();
         app.dirty = true;
+    } else if (app.pointer_on_bar and app.held == 3) {
+        return;
     } else if (!std.meta.eql(old, app.pointer)) try app.reportMouse(app.held, .move);
 }
 
 fn pointedAt(app: *App) Selection.Point {
-    return .{ .row = app.terminal.rowNumber(app.pointer.y), .x = app.pointer.x };
+    return .{ .row = app.tab().terminal.rowNumber(app.pointer.y), .x = app.pointer.x };
 }
 
 fn reportMouse(app: *App, which: u8, action: @FieldType(input.Mouse, "action")) !void {
-    try input.encodeMouse(app.gpa, &app.to_program, .{
+    try input.encodeMouse(app.gpa, &app.tab().to_program, .{
         .button = which,
         .action = action,
         .x = app.pointer.x,
         .y = app.pointer.y,
-        .modifiers = app.window.modifiers,
-    }, app.terminal.modes);
-    try app.writeToProgram();
+        .modifiers = app.modifiers,
+    }, app.tab().terminal.modes);
+    app.tab().flush();
 }
 
 fn button(app: *App, code: u32, pressed: bool) !void {
@@ -409,8 +543,15 @@ fn button(app: *App, code: u32, pressed: bool) !void {
         app.selecting = false;
         return app.copySelection(.primary);
     }
+    if (app.pointer_on_bar and app.held == 3) {
+        if (!pressed) return;
+        const at = Renderer.tabAt(app.pointer.x, app.tab().terminal.primary.cols, app.tabs.items.len);
+        if (which == 0) try app.changeTab(at);
+        if (which == 1) app.tabs.items[at].ended = true;
+        return;
+    }
     // Shift selects even when the program wants the mouse.
-    if (app.held != 3 or app.terminal.modes.mouse != .off and !app.window.modifiers.shift) {
+    if (app.held != 3 or app.tab().terminal.modes.mouse != .off and !app.modifiers.shift) {
         if (!pressed and app.held == 3) return;
         app.held = if (pressed) which else 3;
         return app.reportMouse(which, if (pressed) .press else .release);
@@ -423,7 +564,7 @@ fn button(app: *App, code: u32, pressed: bool) !void {
     const again = now() - c.at < double_click and c.x == app.pointer.x and c.y == app.pointer.y;
     c.* = .{ .at = now(), .x = app.pointer.x, .y = app.pointer.y, .count = if (again) c.count % 3 + 1 else 1 };
     const at = app.pointedAt();
-    app.selection = .{ .anchor = at, .head = at, .unit = switch (c.count) {
+    app.tab().selection = .{ .anchor = at, .head = at, .unit = switch (c.count) {
         1 => .character,
         2 => .word,
         else => .line,
@@ -433,9 +574,9 @@ fn button(app: *App, code: u32, pressed: bool) !void {
 }
 
 fn scroll(app: *App, clicks: f32, pixels: f32) !void {
-    const t = &app.terminal;
+    const t = &app.tab().terminal;
     const scale = @as(f32, @floatFromInt(app.window.scale)) / 120;
-    const wants_mouse = t.modes.mouse != .off and !app.window.modifiers.shift;
+    const wants_mouse = t.modes.mouse != .off and !app.modifiers.shift;
     const per_click: f32 = if (wants_mouse) 1 else config.lines_per_wheel_click;
     app.scroll_rest += if (clicks != 0) clicks * per_click else pixels * scale / @as(f32, @floatFromInt(app.library.metrics.height));
     const lines: isize = @intFromFloat(std.math.clamp(@trunc(app.scroll_rest), -1000, 1000));
@@ -448,9 +589,9 @@ fn scroll(app: *App, clicks: f32, pixels: f32) !void {
         const symbol: Keymap.Symbol = if (lines < 0) .up else .down;
         for (0..@abs(lines)) |_| {
             const arrow: input.Key = .{ .symbol = symbol, .base = symbol, .shifted = symbol };
-            try input.encodeKey(app.gpa, &app.to_program, arrow, t.keyboardFlags(), t.modes.application_cursor);
+            try input.encodeKey(app.gpa, &app.tab().to_program, arrow, t.keyboardFlags(), t.modes.application_cursor);
         }
-        try app.writeToProgram();
+        app.tab().flush();
     } else {
         t.scrollView(-lines);
         app.dirty = true;
@@ -460,15 +601,15 @@ fn scroll(app: *App, clicks: f32, pixels: f32) !void {
 // Copying and pasting
 
 fn copySelection(app: *App, which: wayland.Selection) !void {
-    const selection = app.selection orelse return;
-    const text = try selection.text(app.gpa, &app.terminal);
+    const selection = app.tab().selection orelse return;
+    const text = try selection.text(app.gpa, &app.tab().terminal);
     defer app.gpa.free(text);
     if (text.len > 0) try app.window.copy(which, text);
 }
 
 fn paste(app: *App, which: wayland.Selection) !void {
     if (app.pasting != null) return;
-    if (try app.window.paste(which)) |fd| app.pasting = .{ .fd = fd };
+    if (try app.window.paste(which)) |fd| app.pasting = .{ .fd = fd, .tab = app.tab() };
 }
 
 fn continuePaste(app: *App) !void {
@@ -485,17 +626,21 @@ fn continuePaste(app: *App) !void {
         if (rc == 0 or p.text.items.len > max_paste) break;
         try p.text.appendSlice(app.gpa, buf[0..rc]);
     }
-    defer {
-        _ = linux.close(p.fd);
-        p.text.deinit(app.gpa);
-        app.pasting = null;
-    }
-    app.returnToPrompt();
-    const bracketed = app.terminal.modes.bracketed_paste;
-    if (bracketed) try app.to_program.appendSlice(app.gpa, "\x1b[200~");
-    try appendPasted(app.gpa, &app.to_program, p.text.items, bracketed);
-    if (bracketed) try app.to_program.appendSlice(app.gpa, "\x1b[201~");
-    try app.writeToProgram();
+    defer app.endPaste();
+    const to = p.tab;
+    app.returnToPrompt(to);
+    const bracketed = to.terminal.modes.bracketed_paste;
+    if (bracketed) try to.to_program.appendSlice(app.gpa, "\x1b[200~");
+    try appendPasted(app.gpa, &to.to_program, p.text.items, bracketed);
+    if (bracketed) try to.to_program.appendSlice(app.gpa, "\x1b[201~");
+    to.flush();
+}
+
+fn endPaste(app: *App) void {
+    const p = &app.pasting.?;
+    _ = linux.close(p.fd);
+    p.text.deinit(app.gpa);
+    app.pasting = null;
 }
 
 /// Leaves out what could end the brackets or act like a key.

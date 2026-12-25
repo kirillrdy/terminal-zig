@@ -12,7 +12,7 @@ pid: posix.pid_t,
 /// Becomes readable when the program ends.
 pid_fd: posix.fd_t,
 
-pub fn spawn(arena: Allocator, argv: []const [:0]const u8, environ: *const std.process.Environ.Map, cols: usize, rows: usize) !Pty {
+pub fn spawn(arena: Allocator, argv: []const [:0]const u8, environ: *const std.process.Environ.Map, cols: usize, rows: usize, beside: ?Pty) !Pty {
     const fd = try check(linux.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true, .NONBLOCK = true }, 0));
     errdefer _ = linux.close(fd);
     var unlock: c_int = 0;
@@ -38,11 +38,15 @@ pub fn spawn(arena: Allocator, argv: []const [:0]const u8, environ: *const std.p
     for (args, argv) |*to, from| to.* = from;
     const path = (try find(arena, argv[0], environ)) orelse return error.ProgramNotFound;
 
+    var cwd_buf: [64]u8 = undefined;
+    const cwd = if (beside) |b| b.directory(&cwd_buf) else null;
+
     var pty: Pty = .{ .fd = fd, .pid = undefined, .pid_fd = undefined };
     pty.resize(cols, rows, 0, 0);
     pty.pid = try check(linux.fork());
     if (pty.pid == 0) {
         _ = linux.setsid();
+        if (cwd) |link| _ = linux.chdir(link);
         _ = linux.ioctl(slave, linux.T.IOCSCTTY, 0);
         for (0..3) |i| _ = linux.dup2(slave, @intCast(i));
         // The launcher may have ignored signals which programs rely on.
@@ -55,7 +59,7 @@ pub fn spawn(arena: Allocator, argv: []const [:0]const u8, environ: *const std.p
         _ = linux.write(2, message, message.len);
         linux.exit_group(127);
     }
-    errdefer pty.hangUp();
+    errdefer _ = linux.kill(pty.pid, .HUP);
     pty.pid_fd = try check(linux.pidfd_open(pty.pid, 0));
     return pty;
 }
@@ -84,12 +88,22 @@ fn isExecutable(path: [:0]const u8) bool {
     return linux.errno(linux.access(path, linux.X_OK)) == .SUCCESS;
 }
 
-fn hangUp(p: Pty) void {
-    _ = linux.kill(p.pid, .HUP);
+/// Where the program is, as a link.
+fn directory(p: Pty, buf: *[64]u8) [:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, "/proc/{d}/cwd", .{p.pid}, 0) catch unreachable;
+}
+
+/// Forgets programs which have ended.
+pub fn reap() void {
+    var status: i32 = undefined;
+    while (true) {
+        const rc = linux.waitpid(-1, &status, linux.W.NOHANG);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+    }
 }
 
 pub fn deinit(p: Pty) void {
-    p.hangUp();
+    _ = linux.pidfd_send_signal(p.pid_fd, .HUP, null, 0);
     _ = linux.close(p.pid_fd);
     _ = linux.close(p.fd);
 }
@@ -114,7 +128,7 @@ pub fn spawnTerminal(p: Pty, argv: [:null]?[*:0]const u8, environ: std.process.E
     exe[len] = 0;
     argv[0] = exe[0..len :0];
     var buf: [64]u8 = undefined;
-    const cwd = std.fmt.bufPrintSentinel(&buf, "/proc/{d}/cwd", .{p.pid}, 0) catch unreachable;
+    const cwd = p.directory(&buf);
     const pid = linux.fork();
     if (linux.errno(pid) != .SUCCESS) return;
     if (pid == 0) {

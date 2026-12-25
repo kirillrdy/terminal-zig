@@ -17,6 +17,7 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 - Clipboard and primary selection, also for programs through OSC 52 (they can write, but not read)
 - Mouse reporting, bracketed paste, focus events, synchronized output, kitty's keyboard protocol
 - Keyboard layouts from the compositor, with shortcuts that also work in layouts without Latin letters
+- Tabs, with a bar that only shows when there are several
 - Fractional scaling
 
 ## Keys
@@ -29,6 +30,10 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 | Shift+drag | select while a program uses the mouse |
 | Shift+PageUp, PageDown, Home, End | scroll back |
 | Ctrl+plus, minus, 0 | font size |
+| Ctrl+Shift+T, Ctrl+Shift+W | open a tab in the same directory, close it |
+| Ctrl+Tab, Ctrl+PageDown | next tab; previous with Ctrl+Shift+Tab, Ctrl+PageUp |
+| Alt+1 to Alt+8, Alt+9 | go to a tab, to the last one |
+| Click, middle click on a tab | go to it, close it |
 | Ctrl+Shift+N | new window in the same directory |
 
 ## Configuration
@@ -39,7 +44,8 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 
 | | |
 | --- | --- |
-| `App.zig` | event loop, shortcuts, mouse, clipboard |
+| `App.zig` | event loop, tabs, shortcuts, mouse, clipboard |
+| `Tab.zig` | one shell with its terminal |
 | `wayland.zig` | window, input and clipboard over the Wayland socket |
 | `Pty.zig` | runs the shell |
 | `Parser.zig` | splits output into text and escape sequences |
@@ -56,7 +62,7 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 
 ## Not there yet
 
-- Tabs and splits, search, clickable links, images
+- Splits, search, clickable links, images
 - Dead keys, compose and input methods
 - Ligatures, flags and other emoji made of several characters, right-to-left text, `gvar` variable fonts
 - Window decorations of its own: the compositor has to draw them, which GNOME does not

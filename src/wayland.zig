@@ -13,6 +13,9 @@ pub const Event = union(enum) {
     frame,
     close,
     focus: bool,
+    /// These come in order with the keys, as many can arrive at once. The keymap is for the receiver to free.
+    keymap: Keymap,
+    modifiers: struct { active: Keymap.Modifiers, layout: u32 },
     /// Keys use the numbers of the keymap.
     key: struct { code: u32, pressed: bool },
     pointer: struct { x: f32, y: f32 },
@@ -106,9 +109,6 @@ pub const Window = struct {
     configured: bool = false,
     closed: bool = false,
 
-    keymap: ?Keymap = null,
-    modifiers: Keymap.Modifiers = .{},
-    layout: u32 = 0,
     /// Keys to repeat per second, after a delay in milliseconds.
     repeat_rate: u32 = 25,
     repeat_delay: u32 = 600,
@@ -178,7 +178,7 @@ pub const Window = struct {
         for (w.in_fds.items) |fd| _ = linux.close(fd);
         for (w.out_fds.items) |fd| _ = linux.close(fd);
         for (w.selections) |s| w.gpa.free(s.copied);
-        if (w.keymap) |*k| k.deinit();
+        for (w.events.items) |*event| if (event.* == .keymap) event.keymap.deinit();
         w.buffers.deinit(w.gpa);
         w.out.deinit(w.gpa);
         w.out_fds.deinit(w.gpa);
@@ -629,12 +629,12 @@ pub const Window = struct {
                 if (format != 1 or size == 0) return;
                 const text = posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch return;
                 defer posix.munmap(text);
-                const keymap = Keymap.parse(w.gpa, std.mem.sliceTo(text, 0)) catch |err| switch (err) {
+                var keymap = Keymap.parse(w.gpa, std.mem.sliceTo(text, 0)) catch |err| switch (err) {
                     error.OutOfMemory => |e| return e,
                     error.InvalidKeymap => return std.log.warn("cannot read the keyboard layout", .{}),
                 };
-                if (w.keymap) |*old| old.deinit();
-                w.keymap = keymap;
+                errdefer keymap.deinit();
+                try w.emit(.{ .keymap = keymap });
             },
             1 => {
                 w.serial = try args.uint();
@@ -652,8 +652,7 @@ pub const Window = struct {
             4 => {
                 _ = try args.uint();
                 const active = try args.uint() | try args.uint() | try args.uint();
-                w.modifiers = @bitCast(@as(u8, @truncate(active)));
-                w.layout = try args.uint();
+                try w.emit(.{ .modifiers = .{ .active = @bitCast(@as(u8, @truncate(active))), .layout = try args.uint() } });
             },
             5 => {
                 w.repeat_rate = @intCast(@max(0, try args.int()));
