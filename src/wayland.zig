@@ -19,6 +19,7 @@ pub const Event = union(enum) {
     /// Keys use the numbers of the keymap.
     key: struct { code: u32, pressed: bool },
     pointer: struct { x: f32, y: f32 },
+    pointer_left,
     button: struct { code: u32, pressed: bool },
     scroll: struct { clicks: f32, pixels: f32 },
     /// Another program wants what we copied.
@@ -586,6 +587,7 @@ pub const Window = struct {
                 if (w.cursor_device != 0) try w.request(w.cursor_device, 1, .{ serial, @as(u32, text_cursor) });
                 try w.emit(.{ .pointer = .{ .x = try args.fixed(), .y = try args.fixed() } });
             },
+            1 => try w.emit(.pointer_left),
             2 => {
                 _ = try args.uint();
                 try w.emit(.{ .pointer = .{ .x = try args.fixed(), .y = try args.fixed() } });

@@ -49,7 +49,10 @@ selecting: bool = false,
 /// Where the pointer is in the window, and the cell there.
 pointer_at: struct { x: f32 = 0, y: f32 = 0 } = .{},
 pointer: struct { x: usize = 0, y: usize = 0 } = .{},
+pointer_in_window: bool = false,
 pointer_on_bar: bool = false,
+/// What it is on in the bar.
+hover: ?Renderer.Bar.Target = null,
 /// Which button the program knows to be held, or 3 for none.
 held: u8 = 3,
 last_click: struct { at: u64 = 0, x: usize = 0, y: usize = 0, count: u8 = 0 } = .{},
@@ -130,7 +133,7 @@ fn gridSize(app: *App) [2]usize {
     const scale = app.window.scale;
     app.library.setSize(pixelsFromPoints(app.font_size, scale));
     app.renderer.padding = config.padding * scale / 120;
-    app.renderer.bar_height = if (app.tabs.items.len > 1) app.library.metrics.height + app.renderer.padding else 0;
+    app.renderer.bar_height = if (app.tabs.items.len > 1) app.renderer.barHeight() else 0;
     const width, const height = app.window.pixelSize();
     const metrics = app.library.metrics;
     return .{
@@ -286,6 +289,7 @@ fn draw(app: *App) !void {
         .selection = if (t.selection) |s| s.range(t.terminal.screen()) else null,
         .tabs = app.tabs.items,
         .active = app.active,
+        .hover = app.hover,
     };
     if (try app.renderer.draw(&t.terminal, buffer, view)) |area| try app.window.present(buffer, area[0], area[1]);
     app.dirty = false;
@@ -368,6 +372,10 @@ fn handle(app: *App, event: wayland.Event) !void {
             try app.key(k.code, if (k.pressed) .press else .release);
         },
         .pointer => |p| try app.movePointer(p.x, p.y),
+        .pointer_left => {
+            app.pointer_in_window = false;
+            _ = app.locatePointer();
+        },
         .button => |b| try app.button(b.code, b.pressed),
         .scroll => |s| try app.scroll(s.clicks, s.pixels),
         .send => |s| {
@@ -500,12 +508,19 @@ fn locatePointer(app: *App) i2 {
         .y = @intFromFloat(std.math.clamp(line, 0, last_line)),
     };
     app.pointer_on_bar = app.pointer_at.y * scale < bar;
+    const hover = if (app.pointer_in_window and app.pointer_on_bar and !app.selecting and app.held == 3)
+        app.renderer.barLayout(app.window.pixelSize()[0], app.tabs.items.len).at(@intFromFloat(@max(0, app.pointer_at.x * scale)))
+    else
+        null;
+    if (!std.meta.eql(hover, app.hover)) app.dirty = true;
+    app.hover = hover;
     return if (line < 0) -1 else if (line > last_line) 1 else 0;
 }
 
 fn movePointer(app: *App, x: f32, y: f32) !void {
     const old = app.pointer;
     app.pointer_at = .{ .x = x, .y = y };
+    app.pointer_in_window = true;
     const outside = app.locatePointer();
     if (app.selecting) {
         if (outside < 0) app.tab().terminal.scrollView(1);
@@ -545,9 +560,11 @@ fn button(app: *App, code: u32, pressed: bool) !void {
     }
     if (app.pointer_on_bar and app.held == 3) {
         if (!pressed) return;
-        const at = Renderer.tabAt(app.pointer.x, app.tab().terminal.primary.cols, app.tabs.items.len);
-        if (which == 0) try app.changeTab(at);
-        if (which == 1) app.tabs.items[at].ended = true;
+        _ = app.locatePointer();
+        const at = app.hover orelse return;
+        if (which == 1 or which == 0 and at.close) {
+            app.tabs.items[at.tab].ended = true;
+        } else if (which == 0) try app.changeTab(at.tab);
         return;
     }
     // Shift selects even when the program wants the mouse.

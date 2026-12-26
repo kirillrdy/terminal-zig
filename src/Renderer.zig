@@ -21,7 +21,8 @@ library: *Library,
 padding: usize = 0,
 /// Of the tabs above the terminal, or 0 to hide them.
 bar_height: usize = 0,
-bar: std.ArrayList(Cell) = .empty,
+/// The titles in the bar, all of which have as many cells.
+titles: std.ArrayList(Cell) = .empty,
 /// Hashes of what the window shows now.
 shown: std.ArrayList(u64) = .empty,
 
@@ -30,6 +31,7 @@ pub const View = struct {
     selection: ?Selection.Range,
     tabs: []const *Tab,
     active: usize,
+    hover: ?Bar.Target,
 };
 
 const Cursor = struct {
@@ -47,7 +49,7 @@ const RowState = extern struct {
 
 pub fn deinit(r: *Renderer) void {
     r.shown.deinit(r.gpa);
-    r.bar.deinit(r.gpa);
+    r.titles.deinit(r.gpa);
 }
 
 /// Returns the first and last row of pixels to update, or null if there is
@@ -80,10 +82,14 @@ pub fn draw(r: *Renderer, t: *Terminal, b: *Buffer, view: View) !?[2]usize {
     }
 
     if (r.bar_height > 0) {
-        try r.layOutBar(t, view, screen.cols);
-        const hash = std.hash.Wyhash.hash(seed, std.mem.sliceAsBytes(r.bar.items));
+        const bar = r.barLayout(b.width, view.tabs.len);
+        try r.layOutTitles(bar, view);
+        var h: std.hash.Wyhash = .init(seed);
+        std.hash.autoHash(&h, .{ view.tabs.len, view.active, view.hover });
+        h.update(std.mem.sliceAsBytes(r.titles.items));
+        const hash = h.final();
         if (b.rows.items[1] != hash) {
-            try r.drawBar(t, b, view);
+            try r.drawBar(t, b, bar, view);
             b.rows.items[1] = hash;
         }
         if (r.shown.items[1] != hash) {
@@ -121,37 +127,76 @@ pub fn draw(r: *Renderer, t: *Terminal, b: *Buffer, view: View) !?[2]usize {
     return if (top < bottom) .{ top, bottom } else null;
 }
 
-/// The first column of a tab, all of which are equally wide.
-fn tabStart(i: usize, cols: usize, count: usize) usize {
-    return i * cols / count;
-}
+/// Where things are in the bar, in pixels.
+pub const Bar = struct {
+    width: usize,
+    height: usize,
+    padding: usize,
+    cell: [2]usize,
+    count: usize,
 
-pub fn tabAt(x: usize, cols: usize, count: usize) usize {
-    var i = count - 1;
-    while (tabStart(i, cols, count) > x) i -= 1;
-    return i;
-}
+    /// What the pointer is on.
+    pub const Target = struct { tab: usize, close: bool };
 
-fn barColor(t: *const Terminal) u24 {
-    return mix(t.colors.bg, t.colors.fg, 36);
-}
-
-/// Puts the titles into a row of cells.
-fn layOutBar(r: *Renderer, t: *const Terminal, view: View, cols: usize) !void {
-    try r.bar.resize(r.gpa, cols);
-    for (view.tabs, 0..) |tab, i| {
-        const active = i == view.active;
-        const style: Screen.Style = .{
-            .fg = .{ .kind = .rgb, .value = t.colors.fg },
-            .bg = .{ .kind = .rgb, .value = if (active) t.colors.bg else barColor(t) },
-            .bold = active,
-            .dim = !active,
-        };
-        const cells = r.bar.items[tabStart(i, cols, view.tabs.len)..tabStart(i + 1, cols, view.tabs.len)];
-        @memset(cells, .{ .style = style });
-        if (cells.len < 3) continue;
-        layOutTitle(cells[1 .. cells.len - 1], tab.terminal.title.items, style);
+    /// Tabs are equally wide, and have a gap of the padding around them.
+    fn start(bar: Bar, i: usize) usize {
+        return bar.padding / 2 + i * (bar.width -| bar.padding) / bar.count;
     }
+
+    fn left(bar: Bar, i: usize) usize {
+        return bar.start(i) + bar.padding / 2;
+    }
+
+    fn right(bar: Bar, i: usize) usize {
+        return @max(bar.left(i), bar.start(i + 1) -| (bar.padding - bar.padding / 2));
+    }
+
+    fn narrowest(bar: Bar) usize {
+        return (bar.width -| bar.padding) / bar.count -| bar.padding;
+    }
+
+    /// Narrow tabs leave all of their room to the title.
+    fn hasClose(bar: Bar) bool {
+        return bar.narrowest() >= 2 * bar.closeRoom() + 4 * bar.cell[0];
+    }
+
+    /// The button is a square as tall as a line of text.
+    fn closeRoom(bar: Bar) usize {
+        return bar.cell[1] + 2 * bar.padding;
+    }
+
+    fn closeLeft(bar: Bar, i: usize) usize {
+        return bar.right(i) -| (bar.padding + bar.cell[1]);
+    }
+
+    /// How many cells a title has. It is as far from the left as from the button.
+    fn titleCols(bar: Bar) usize {
+        const side = if (bar.hasClose()) bar.closeRoom() else bar.padding;
+        return (bar.narrowest() -| 2 * side) / bar.cell[0];
+    }
+
+    pub fn at(bar: Bar, x: usize) Target {
+        var i = bar.count - 1;
+        while (i > 0 and bar.start(i) > x) i -= 1;
+        return .{ .tab = i, .close = bar.hasClose() and x >= bar.closeLeft(i) and x < bar.right(i) };
+    }
+};
+
+pub fn barHeight(r: *const Renderer) usize {
+    return r.library.metrics.height + 4 * r.padding;
+}
+
+pub fn barLayout(r: *const Renderer, width: usize, count: usize) Bar {
+    const metrics = r.library.metrics;
+    return .{ .width = width, .height = r.bar_height, .padding = r.padding, .cell = .{ metrics.width, metrics.height }, .count = count };
+}
+
+fn layOutTitles(r: *Renderer, bar: Bar, view: View) !void {
+    const cols = bar.titleCols();
+    try r.titles.resize(r.gpa, cols * view.tabs.len);
+    @memset(r.titles.items, .{});
+    if (cols == 0) return;
+    for (view.tabs, 0..) |tab, i| layOutTitle(r.titles.items[i * cols ..][0..cols], tab.terminal.title.items, .{});
 }
 
 /// In the middle, or cut off with an ellipsis.
@@ -178,17 +223,48 @@ fn widthInTitle(cp: u21) usize {
     return if (cp < 0x20 or cp >= 0x7F and cp < 0xA0) 0 else unicode.width(cp);
 }
 
-fn drawBar(r: *Renderer, t: *Terminal, b: *Buffer, view: View) !void {
+fn drawBar(r: *Renderer, t: *const Terminal, b: *Buffer, bar: Bar, view: View) !void {
     const metrics = r.library.metrics;
-    const canvas: Canvas = .{ .pixels = b.pixels(), .width = b.width, .top = 0, .bottom = @min(r.bar_height, b.height) };
-    canvas.fill(0, 0, b.width, r.bar_height, barColor(t));
-    const cols = r.bar.items.len;
-    // The outer tabs reach the edges of the window.
-    const last = view.active + 1 == view.tabs.len;
-    const left = if (view.active == 0) 0 else r.padding + tabStart(view.active, cols, view.tabs.len) * metrics.width;
-    const right = if (last) b.width else r.padding + tabStart(view.active + 1, cols, view.tabs.len) * metrics.width;
-    canvas.fill(left, 0, right, r.bar_height, t.colors.bg);
-    try r.drawRow(t, b, r.bar.items, r.padding / 2, null, .{ 0, 0 });
+    const canvas: Canvas = .{ .pixels = b.pixels(), .width = b.width, .top = 0, .bottom = @min(bar.height, b.height) };
+    const background = mix(t.colors.bg, t.colors.fg, 14);
+    canvas.fill(0, 0, b.width, bar.height, background);
+    const top = bar.padding;
+    const bottom = bar.height - bar.padding;
+    const text_top = (bar.height - metrics.height) / 2;
+    const cols = bar.titleCols();
+
+    for (0..bar.count) |i| {
+        const active = i == view.active;
+        const hovered = if (view.hover) |h| h.tab == i else false;
+        const left = bar.left(i);
+        const right = bar.right(i);
+        const color = mix(background, t.colors.fg, if (active) 40 else if (hovered) 20 else 0);
+        if (active or hovered) canvas.fillRounded(left, top, right, bottom, 2 * bar.padding, color);
+
+        // Tabs which stand out need no line beside them.
+        const next_stands_out = i + 1 == view.active or if (view.hover) |h| h.tab == i + 1 else false;
+        if (!active and !hovered and !next_stands_out and i + 1 < bar.count) {
+            const inset = (bottom - top) / 4;
+            const x = bar.start(i + 1) -| metrics.line / 2;
+            canvas.fill(x, top + inset, x + metrics.line, bottom - inset, mix(background, t.colors.fg, 48));
+        }
+
+        const text_color = if (active) t.colors.fg else mix(color, t.colors.fg, 160);
+        const text_left = left + (right - left -| cols * metrics.width) / 2;
+        for (r.titles.items[i * cols ..][0..cols], 0..) |cell, x| {
+            if (cell.width == .tail or cell.cp <= ' ') continue;
+            const glyph = try r.library.glyph(.{ .cp = cell.cp, .wide = cell.width == .wide }, &.{});
+            canvas.drawGlyph(glyph, text_left + x * metrics.width, text_top, text_color);
+        }
+
+        if (bar.hasClose() and (active or hovered)) {
+            const x = bar.closeLeft(i);
+            const size = metrics.height;
+            const on_button = hovered and view.hover.?.close;
+            if (on_button) canvas.fillRounded(x, text_top, x + size, text_top + size, size / 2, mix(color, t.colors.fg, 40));
+            canvas.drawCross(x, text_top, size, metrics.line, if (on_button) t.colors.fg else mix(color, t.colors.fg, 180));
+        }
+    }
 }
 
 fn cursorIn(t: *Terminal, y: usize, focused: bool) ?Cursor {
@@ -308,6 +384,40 @@ const Canvas = struct {
         for (@min(top, c.bottom)..@min(bottom, c.bottom)) |y| @memset(c.pixels[y * c.width ..][start..end], color);
     }
 
+    fn fillRounded(c: Canvas, left: usize, top: usize, right: usize, bottom: usize, max_radius: usize, color: u24) void {
+        if (left >= right or top >= bottom) return;
+        const radius: f32 = @floatFromInt(@min(max_radius, (right - left) / 2, (bottom - top) / 2));
+        for (@min(top, c.bottom)..@min(bottom, c.bottom)) |y| {
+            const dy = radius - @as(f32, @floatFromInt(@min(y - top, bottom - 1 - y))) - 0.5;
+            for (@min(left, c.width)..@min(right, c.width)) |x| {
+                const dx = radius - @as(f32, @floatFromInt(@min(x - left, right - 1 - x))) - 0.5;
+                const covered = if (dx <= 0 or dy <= 0) 1 else radius + 0.5 - @sqrt(dx * dx + dy * dy);
+                c.blend(x, y, color, covered);
+            }
+        }
+    }
+
+    /// In the middle of a square.
+    fn drawCross(c: Canvas, left: usize, top: usize, size: usize, line: usize, color: u24) void {
+        const middle = @as(f32, @floatFromInt(size)) / 2;
+        const reach = middle * 0.4;
+        const half = @as(f32, @floatFromInt(line)) / 2;
+        for (@min(top, c.bottom)..@min(top + size, c.bottom)) |y| {
+            const dy = @as(f32, @floatFromInt(y - top)) + 0.5 - middle;
+            for (@min(left, c.width)..@min(left + size, c.width)) |x| {
+                const dx = @as(f32, @floatFromInt(x - left)) + 0.5 - middle;
+                const across = @abs(@abs(dx) - @abs(dy)) / @sqrt(2.0);
+                const along = @max(@abs(dx), @abs(dy));
+                c.blend(x, y, color, @min(half + 0.5 - across, reach + 0.5 - along));
+            }
+        }
+    }
+
+    fn blend(c: Canvas, x: usize, y: usize, color: u24, covered: f32) void {
+        const pixel = &c.pixels[y * c.width + x];
+        pixel.* = mix(@truncate(pixel.*), color, @intFromFloat(@round(std.math.clamp(covered, 0, 1) * 255)));
+    }
+
     fn drawGlyph(c: Canvas, glyph: *const Library.Glyph, cell_left: usize, cell_top: usize, color: u24) void {
         const m = glyph.mask;
         const left = @as(isize, @intCast(cell_left)) + m.left;
@@ -404,10 +514,20 @@ test layOutTitle {
     }
 }
 
-test tabAt {
-    for ([_]usize{ 1, 2, 3, 7, 30 }) |count| for (0..20) |x| {
-        const i = tabAt(x, 20, count);
-        try std.testing.expect(x >= tabStart(i, 20, count) and x < tabStart(i + 1, 20, count));
+test Bar {
+    for ([_]usize{ 1, 2, 3, 7, 30, 500 }) |count| for ([_]usize{ 0, 3, 40, 801 }) |width| {
+        const bar: Bar = .{ .width = width, .height = 37, .padding = 5, .cell = .{ 10, 21 }, .count = count };
+        for (0..width) |x| {
+            const target = bar.at(x);
+            try std.testing.expect(target.tab == 0 or x >= bar.start(target.tab));
+            try std.testing.expect(target.tab + 1 == count or x < bar.start(target.tab + 1));
+        }
+        for (0..count) |i| {
+            try std.testing.expect(bar.left(i) <= bar.right(i));
+            if (!bar.hasClose()) continue;
+            try std.testing.expectEqual(Bar.Target{ .tab = i, .close = true }, bar.at(bar.closeLeft(i)));
+            try std.testing.expectEqual(Bar.Target{ .tab = i, .close = false }, bar.at(bar.left(i)));
+        }
     };
 }
 

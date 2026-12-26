@@ -33,7 +33,7 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 | Ctrl+Shift+T, Ctrl+Shift+W | open a tab in the same directory, close it |
 | Ctrl+Tab, Ctrl+PageDown | next tab; previous with Ctrl+Shift+Tab, Ctrl+PageUp |
 | Alt+1 to Alt+8, Alt+9 | go to a tab, to the last one |
-| Click, middle click on a tab | go to it, close it |
+| Click on a tab, on its cross | go to it, close it; middle click also closes |
 | Ctrl+Shift+N | new window in the same directory |
 
 ## Configuration
