@@ -262,7 +262,8 @@ pub fn setSize(lib: *Library, size: f32) void {
     const ascent = face.ascent * scale;
     const height = @round((face.ascent + face.descent + face.line_gap) * scale);
     const baseline = @round(ascent + face.line_gap * scale / 2);
-    const line = @max(1, @round(face.underline_thickness * scale));
+    // Rounded up, or lines look thin next to the text on dense screens.
+    const line = @max(1, @ceil(face.underline_thickness * scale));
     const underline = @min(height - line, baseline + @max(1, @round(face.underline_position * scale)));
     lib.metrics = .{
         .width = @intFromFloat(@max(1, @round(face.advance(face.glyphIndex('0')) * scale))),

@@ -344,10 +344,21 @@ const Canvas = struct {
                 const height = @max(2, line * 2);
                 const base = @min(top, c.bottom -| (height + line));
                 const length: f32 = @floatFromInt(right - left);
-                for (left..right) |x| {
+                const rise = @as(f32, @floatFromInt(height)) / 2;
+                const half = @as(f32, @floatFromInt(line)) / 2;
+                for (left..@min(right, c.width)) |x| {
                     const phase = (@as(f32, @floatFromInt(x - left)) + 0.5) / length * std.math.tau;
-                    const y = base + @as(usize, @intFromFloat(@round((1 - @cos(phase)) / 2 * @as(f32, @floatFromInt(height)))));
-                    c.fill(x, y, x + 1, y + line, color);
+                    const middle = half + (1 - @cos(phase)) * rise;
+                    // Taller where it is steep, to look equally thick everywhere.
+                    const slope = @sin(phase) * rise * std.math.tau / length;
+                    const reach = half * @sqrt(1 + slope * slope);
+                    for (base..@min(base + height + line, c.bottom)) |y| {
+                        const above: f32 = @floatFromInt(y - base);
+                        const covered = @min(above + 1, middle + reach) - @max(above, middle - reach);
+                        if (covered <= 0) continue;
+                        const pixel = &c.pixels[y * c.width + x];
+                        pixel.* = mix(@truncate(pixel.*), color, @intFromFloat(@round(covered * 255)));
+                    }
                 }
             },
             .dotted, .dashed => {
@@ -404,4 +415,19 @@ test mix {
     try std.testing.expectEqual(0x123456, mix(0x123456, 0xFFFFFF, 0));
     try std.testing.expectEqual(0xFEDCBA, mix(0x123456, 0xFEDCBA, 255));
     try std.testing.expectEqual(0x808080, mix(0, 0xFFFFFF, 128));
+}
+
+test "curly underlines are equally thick everywhere and stay inside the row" {
+    for ([_][2]usize{ .{ 10, 1 }, .{ 19, 2 }, .{ 38, 3 } }) |case| {
+        const width, const line = case;
+        var pixels: [38 * 20]u32 = @splat(0);
+        const canvas: Canvas = .{ .pixels = pixels[0 .. width * 20], .width = width, .top = 0, .bottom = 18 };
+        canvas.underline(.curly, 0, width, 15, line, 0xFFFFFF);
+        for (0..width) |x| {
+            var sum: usize = 0;
+            for (0..18) |y| sum += pixels[y * width + x] & 0xFF;
+            try std.testing.expect(sum + 8 >= line * 255);
+        }
+        for (pixels[width * 18 .. width * 20]) |p| try std.testing.expectEqual(0, p);
+    }
 }
