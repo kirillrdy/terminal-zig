@@ -220,6 +220,7 @@ fn closeEndedTabs(app: *App) !void {
 
 /// Waits for something to happen, and deals with it.
 fn turn(app: *App) !void {
+    try app.window.setCursor(if (app.hover != null) .pointer else .text);
     try app.window.flush();
 
     const first_tab = 2;

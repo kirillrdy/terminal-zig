@@ -28,6 +28,9 @@ pub const Event = union(enum) {
 
 pub const Selection = enum(u1) { clipboard, primary };
 
+/// As numbered by the cursor shape protocol.
+pub const Cursor = enum(u32) { pointer = 4, text = 9 };
+
 pub const Buffer = struct {
     id: u32,
     memory: []align(std.heap.page_size_min) u8,
@@ -97,6 +100,10 @@ pub const Window = struct {
     pointer: u32 = 0,
     keyboard: u32 = 0,
     cursor_device: u32 = 0,
+    /// Of the pointer entering, while it is in the window.
+    enter_serial: ?u32 = null,
+    /// Unknown when the pointer has just entered.
+    cursor: ?Cursor = null,
     frame_callback: u32 = 0,
 
     buffers: std.ArrayList(*Buffer) = .empty,
@@ -196,6 +203,13 @@ pub const Window = struct {
         const text = title[0..len];
         if (!std.unicode.utf8ValidateSlice(text) or std.mem.findScalar(u8, text, 0) != null) return;
         try w.request(w.toplevel, 2, .{text});
+    }
+
+    pub fn setCursor(w: *Window, cursor: Cursor) !void {
+        const serial = w.enter_serial orelse return;
+        if (w.cursor_device == 0 or w.cursor == cursor) return;
+        try w.request(w.cursor_device, 1, .{ serial, @as(u32, @backingInt(cursor)) });
+        w.cursor = cursor;
     }
 
     /// Of the pixels in a buffer.
@@ -568,6 +582,7 @@ pub const Window = struct {
             if (w.cursor_device != 0) try w.request(w.cursor_device, 0, .{});
             if (w.seat_version >= 3) try w.request(w.pointer, 1, .{});
             w.cursor_device = 0;
+            w.enter_serial = null;
             w.pointer = 0;
         }
         if (has_keyboard and w.keyboard == 0) w.keyboard = try w.create(w.seat, 1, .{});
@@ -581,13 +596,15 @@ pub const Window = struct {
     fn pointerEvent(w: *Window, opcode: u16, args: *Args) !void {
         switch (opcode) {
             0 => {
-                const serial = try args.uint();
+                w.enter_serial = try args.uint();
+                w.cursor = null;
                 _ = try args.uint();
-                const text_cursor = 9;
-                if (w.cursor_device != 0) try w.request(w.cursor_device, 1, .{ serial, @as(u32, text_cursor) });
                 try w.emit(.{ .pointer = .{ .x = try args.fixed(), .y = try args.fixed() } });
             },
-            1 => try w.emit(.pointer_left),
+            1 => {
+                w.enter_serial = null;
+                try w.emit(.pointer_left);
+            },
             2 => {
                 _ = try args.uint();
                 try w.emit(.{ .pointer = .{ .x = try args.fixed(), .y = try args.fixed() } });
