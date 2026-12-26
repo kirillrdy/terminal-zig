@@ -14,7 +14,7 @@ string: std.ArrayList(u8) = .empty,
 /// Of an unfinished UTF-8 sequence.
 utf8: struct { left: u8 = 0, cp: u21 = 0, least: u21 = 0 } = .{},
 
-const State = enum { ground, escape, csi, csi_ignore, osc, dcs, ignored_string, osc_escape, dcs_escape, ignored_escape };
+const State = enum { ground, escape, csi, csi_ignore, osc, dcs, apc, ignored_string, osc_escape, dcs_escape, apc_escape, ignored_escape };
 
 const max_string = 16 << 20;
 
@@ -54,6 +54,13 @@ pub fn feed(p: *Parser, handler: anytype, bytes: []const u8) !void {
                 i += n;
                 continue;
             }
+        } else if (p.state == .apc) {
+            // Pictures are long.
+            const start = i;
+            while (i < bytes.len and bytes[i] >= 0x20) i += 1;
+            const room = max_string - p.string.items.len;
+            try p.string.appendSlice(p.gpa, bytes[start..i][0..@min(room, i - start)]);
+            if (i == bytes.len) break;
         }
         try p.byte(handler, bytes[i]);
         i += 1;
@@ -74,14 +81,15 @@ fn printable(bytes: []const u8) usize {
 
 fn byte(p: *Parser, h: anytype, c: u8) !void {
     switch (p.state) {
-        .osc, .dcs, .ignored_string => return p.stringByte(h, c),
-        .osc_escape, .dcs_escape, .ignored_escape => {
+        .osc, .dcs, .apc, .ignored_string => return p.stringByte(h, c),
+        .osc_escape, .dcs_escape, .apc_escape, .ignored_escape => {
             const ended = p.state;
             p.state = .escape;
             p.intermediate = 0;
             switch (ended) {
                 .osc_escape => try h.osc(p.string.items),
                 .dcs_escape => if (c == '\\') try h.dcs(p.string.items),
+                .apc_escape => if (c == '\\') try h.apc(p.string.items),
                 else => {},
             }
         },
@@ -118,7 +126,12 @@ fn byte(p: *Parser, h: anytype, c: u8) !void {
                         return;
                     },
                     ']', 'P', 'X', '^', '_' => {
-                        p.state = if (c == ']') .osc else if (c == 'P') .dcs else .ignored_string;
+                        p.state = switch (c) {
+                            ']' => .osc,
+                            'P' => .dcs,
+                            '_' => .apc,
+                            else => .ignored_string,
+                        };
                         p.string.clearRetainingCapacity();
                         return;
                     },
@@ -166,6 +179,7 @@ fn stringByte(p: *Parser, h: anytype, c: u8) !void {
         0x1B => p.state = switch (p.state) {
             .osc => .osc_escape,
             .dcs => .dcs_escape,
+            .apc => .apc_escape,
             else => .ignored_escape,
         },
         0x18, 0x1A => p.state = .ground,
@@ -226,6 +240,9 @@ const Recorder = struct {
     fn dcs(r: *Recorder, s: []const u8) !void {
         try r.add("<dcs {s}>", .{s});
     }
+    fn apc(r: *Recorder, s: []const u8) !void {
+        try r.add("<apc {s}>", .{s});
+    }
 };
 
 test feed {
@@ -236,7 +253,8 @@ test feed {
         .{ "\x1b[2 q\x1b[H", "<0 { 2 } 0 32 q><0 {  } 0 0 H>" },
         .{ "\x1b]0;hé\x07x", "<osc 0;hé>x" },
         .{ "\x1b]0;a\x1b\\x\x1bPq\x1b\\", "<osc 0;a><esc 0 \\>x<dcs q><esc 0 \\>" },
-        .{ "\x1b_secret\x1b\\ok", "<esc 0 \\>ok" },
+        .{ "\x1b_Ga=q;AA\x1b\\ok", "<apc Ga=q;AA><esc 0 \\>ok" },
+        .{ "\x1b^secret\x1b\\ok", "<esc 0 \\>ok" },
         .{ "\x1b(0é漢🚀", "<esc 40 0>é漢🚀" },
         .{ "\xc3(\xff\xe0\x80\x80", "\u{FFFD}(\u{FFFD}\u{FFFD}" },
         .{ "\x1b[3\x181", "1" },

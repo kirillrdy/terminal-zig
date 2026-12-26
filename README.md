@@ -14,6 +14,7 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 - Any installed TrueType or OpenType font, with fallback to others for missing characters
 - Box drawing, blocks, braille and Powerline symbols drawn to fit the cell exactly
 - 10,000 lines of scrollback, which wrap again when the window is resized
+- Pictures through kitty's graphics protocol, but not its animations
 - Clipboard and primary selection, also for programs through OSC 52 (they can write, but not read)
 - Mouse reporting, bracketed paste, focus events, synchronized output, kitty's keyboard protocol
 - Keyboard layouts from the compositor, with shortcuts that also work in layouts without Latin letters
@@ -50,6 +51,7 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 | `Pty.zig` | runs the shell |
 | `Parser.zig` | splits output into text and escape sequences |
 | `Terminal.zig`, `Screen.zig` | what the sequences do; cells, scrollback, wrapping |
+| `Graphics.zig` | pictures, and where they are on the screen |
 | `Renderer.zig` | draws the rows that changed |
 | `Keymap.zig`, `input.zig` | XKB keymaps; what keys and the mouse send |
 | `font/` | finding, reading and rasterizing fonts |
@@ -62,7 +64,7 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 
 ## Not there yet
 
-- Splits, search, clickable links, images
+- Splits, search, clickable links, sixel images
 - Dead keys, compose and input methods
 - Ligatures, flags and other emoji made of several characters, right-to-left text, `gvar` variable fonts
 - Window decorations of its own: the compositor has to draw them, which GNOME does not

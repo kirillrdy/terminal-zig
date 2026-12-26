@@ -14,6 +14,8 @@ gpa: Allocator,
 id: u64,
 terminal: Terminal,
 pty: Pty,
+/// The size of a cell which the program knows, in pixels.
+cell: [2]usize = .{ 0, 0 },
 /// What the program has yet to read.
 to_program: std.ArrayList(u8) = .empty,
 selection: ?Selection = null,
@@ -46,10 +48,13 @@ pub fn destroy(tab: *Tab) void {
 /// Takes the size of a cell in pixels too.
 pub fn resize(tab: *Tab, size: [2]usize, cell: [2]usize) !void {
     const t = &tab.terminal;
-    if (size[0] == t.primary.cols and size[1] == t.primary.lines.len) return;
+    const same_size = size[0] == t.primary.cols and size[1] == t.primary.lines.len;
+    if (same_size and std.meta.eql(cell, tab.cell)) return;
+    tab.cell = cell;
+    t.cell = cell;
     try t.resize(size[0], size[1]);
     tab.pty.resize(size[0], size[1], size[0] * cell[0], size[1] * cell[1]);
-    tab.selection = null;
+    if (!same_size) tab.selection = null;
 }
 
 /// Sends as much of `to_program` as the program can take now.

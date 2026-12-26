@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Graphics = @import("Graphics.zig");
 const Parser = @import("Parser.zig");
 const Screen = @import("Screen.zig");
 const config = @import("config.zig");
@@ -29,6 +30,11 @@ keyboard: [2]KeyboardStack = @splat(.{}),
 last_printed: u21 = 0,
 clusters: std.ArrayList([]const u21) = .empty,
 cluster_ids: std.HashMapUnmanaged([]const u21, u16, ClusterContext, 80) = .empty,
+/// How often clusters got new ids.
+cluster_epoch: usize = 0,
+graphics: Graphics,
+/// The size of a cell in pixels.
+cell: [2]usize = .{ 8, 16 },
 
 /// What to send to the program.
 reply: std.ArrayList(u8) = .empty,
@@ -99,6 +105,7 @@ const ClusterContext = struct {
 };
 
 const max_cluster = 16;
+const max_clusters = std.math.maxInt(u16);
 
 fn defaultPalette() [256]u24 {
     var p: [256]u24 = undefined;
@@ -121,6 +128,7 @@ pub fn init(gpa: Allocator, cols: usize, rows: usize) !Terminal {
         .alternate = alternate,
         .bottom = rows - 1,
         .tabs = try .initEmpty(gpa, cols),
+        .graphics = .{ .gpa = gpa },
     };
     t.resetTabs(0);
     return t;
@@ -131,6 +139,7 @@ pub fn deinit(t: *Terminal) void {
     t.primary.deinit();
     t.alternate.deinit();
     t.tabs.deinit(t.gpa);
+    t.graphics.deinit();
     for (t.clusters.items) |c| t.gpa.free(c);
     t.clusters.deinit(t.gpa);
     t.cluster_ids.deinit(t.gpa);
@@ -176,7 +185,12 @@ pub fn resize(t: *Terminal, cols: usize, rows: usize) !void {
     const old_cols = t.tabs.bit_length;
     try t.tabs.resize(t.gpa, cols, false);
     if (cols > old_cols) t.resetTabs(old_cols);
-    try t.primary.resize(cols, rows);
+    var marks: std.ArrayList(*usize) = .empty;
+    defer marks.deinit(t.gpa);
+    const cropped = (t.alternate.cursor.y + 1) -| rows;
+    if (cropped > 0) t.graphics.scroll(true, 0, t.alternate.lines.len - 1, t.alternate.lines.len, -@as(isize, @intCast(cropped)), 0, 0);
+    for (t.graphics.placements.items) |*p| if (!p.virtual and !p.alternate) try marks.append(t.gpa, &p.row);
+    try t.primary.resize(cols, rows, marks.items);
     try t.alternate.resizeCropped(cols, rows);
     t.top = 0;
     t.bottom = rows - 1;
@@ -283,7 +297,8 @@ fn combine(t: *Terminal, cp: u21) !void {
     buf[marks.len] = cp;
     const key = buf[0 .. marks.len + 1];
     cell.cluster = t.cluster_ids.get(key) orelse blk: {
-        if (t.clusters.items.len == std.math.maxInt(u16)) return;
+        if (t.clusters.items.len == max_clusters) try t.compactClusters();
+        if (t.clusters.items.len == max_clusters) return;
         const copy = try t.gpa.dupe(u21, key);
         errdefer t.gpa.free(copy);
         try t.clusters.append(t.gpa, copy);
@@ -302,6 +317,37 @@ fn combine(t: *Terminal, cp: u21) !void {
         row.cells[s.cursor.x] = .{ .width = .tail, .style = cell.style };
         t.advance(1);
     }
+}
+
+/// Forgets the clusters which are in no cell. Pictures use up many.
+fn compactClusters(t: *Terminal) !void {
+    const ids = try t.gpa.alloc(u16, t.clusters.items.len + 1);
+    defer t.gpa.free(ids);
+    @memset(ids, 0);
+    const used = std.math.maxInt(u16);
+    for ([_]bool{ true, false }) |marking| {
+        for ([_]*Screen{ &t.primary, &t.alternate }) |s| {
+            for (s.history.dropped..s.firstNumber() + s.lines.len) |number| for (s.rowAt(number).?.cells) |*c| {
+                if (c.cluster == 0) continue;
+                if (marking) ids[c.cluster] = used else c.cluster = ids[c.cluster];
+            };
+        }
+        if (!marking) break;
+        t.cluster_ids.clearRetainingCapacity();
+        var count: u16 = 0;
+        for (t.clusters.items, ids[1..]) |c, *id| {
+            if (id.* == 0) {
+                t.gpa.free(c);
+                continue;
+            }
+            t.clusters.items[count] = c;
+            count += 1;
+            id.* = count;
+            t.cluster_ids.putAssumeCapacity(c, count);
+        }
+        t.clusters.shrinkRetainingCapacity(count);
+    }
+    t.cluster_epoch += 1;
 }
 
 fn translate(charset: Screen.Charset, cp: u21) u21 {
@@ -356,8 +402,21 @@ fn scrollUp(t: *Terminal, n: usize) !void {
     const s = t.screen();
     const before = s.firstNumber();
     try s.scrollUp(t.top, t.bottom, n, s.cursor.style);
+    t.scrollPictures(t.top, -@as(isize, @intCast(@min(n, t.bottom + 1 - t.top))), before);
     // Keep showing the same text to someone who has scrolled back.
     if (t.scrolled > 0) t.scrolled = @min(t.scrolled + s.firstNumber() - before, s.history.len());
+}
+
+fn scrollDown(t: *Terminal, top: usize, n: usize) void {
+    const s = t.screen();
+    s.scrollDown(top, t.bottom, n, s.cursor.style);
+    t.scrollPictures(top, @intCast(@min(n, t.bottom + 1 - top)), s.firstNumber());
+}
+
+fn scrollPictures(t: *Terminal, top: usize, distance: isize, before: usize) void {
+    if (t.graphics.placements.items.len == 0) return;
+    const s = t.screen();
+    t.graphics.scroll(t.on_alternate, top, t.bottom, s.lines.len, distance, before, s.firstNumber());
 }
 
 fn tab(t: *Terminal, count: usize) void {
@@ -392,7 +451,7 @@ pub fn escape(t: *Terminal, intermediate: u8, final: u8) !void {
             'H' => t.tabs.set(s.cursor.x),
             'M' => {
                 s.cursor.pending_wrap = false;
-                if (s.cursor.y == t.top) s.scrollDown(t.top, t.bottom, 1, s.cursor.style) else s.cursor.y -|= 1;
+                if (s.cursor.y == t.top) t.scrollDown(t.top, 1) else s.cursor.y -|= 1;
             },
             'Z' => try t.deviceAttributes(),
             'c' => try t.reset(),
@@ -435,6 +494,7 @@ fn reset(t: *Terminal) !void {
     t.keyboard = @splat(.{});
     t.scrolled = 0;
     t.resetTabs(0);
+    t.graphics.clear();
 }
 
 pub fn csi(t: *Terminal, p: *const Csi) !void {
@@ -467,7 +527,7 @@ pub fn csi(t: *Terminal, p: *const Csi) !void {
         'J' => t.eraseDisplay(p.get(0, 0)),
         'K' => t.eraseLine(p.get(0, 0)),
         'L' => if (c.y >= t.top and c.y <= t.bottom) {
-            s.scrollDown(c.y, t.bottom, n, c.style);
+            t.scrollDown(c.y, n);
             t.setColumn(0);
         },
         'M' => if (c.y >= t.top and c.y <= t.bottom) {
@@ -476,6 +536,7 @@ pub fn csi(t: *Terminal, p: *const Csi) !void {
             const count = @min(n, area.len);
             Screen.rotate(area, count);
             for (area[area.len - count ..]) |*r| Screen.clearRow(r, c.style);
+            t.scrollPictures(c.y, -@as(isize, @intCast(count)), s.firstNumber());
             t.setColumn(0);
         },
         'P' => {
@@ -489,7 +550,7 @@ pub fn csi(t: *Terminal, p: *const Csi) !void {
             c.pending_wrap = false;
         },
         'S' => try t.scrollUp(n),
-        'T' => s.scrollDown(t.top, t.bottom, n, c.style),
+        'T' => t.scrollDown(t.top, n),
         'X' => {
             Screen.clearCells(&s.lines[c.y], c.x, @min(s.cols, c.x + n), c.style);
             c.pending_wrap = false;
@@ -525,7 +586,12 @@ pub fn csi(t: *Terminal, p: *const Csi) !void {
         },
         's' => s.saved = s.cursor,
         'u' => t.restoreCursor(),
-        't' => if (p.get(0, 0) == 18) try t.respond("\x1b[8;{d};{d}t", .{ s.lines.len, s.cols }),
+        't' => switch (p.get(0, 0)) {
+            14 => try t.respond("\x1b[4;{d};{d}t", .{ s.lines.len * t.cell[1], s.cols * t.cell[0] }),
+            16 => try t.respond("\x1b[6;{d};{d}t", .{ t.cell[1], t.cell[0] }),
+            18 => try t.respond("\x1b[8;{d};{d}t", .{ s.lines.len, s.cols }),
+            else => {},
+        },
         else => {},
     }
 }
@@ -644,7 +710,10 @@ fn setMode(t: *Terminal, mode: u16, on: bool) void {
             if (on == t.on_alternate) return;
             if (on) t.escapeSave();
             t.setAlternate(on);
-            if (on) for (t.alternate.lines) |*l| Screen.clearRow(l, t.alternate.cursor.style);
+            if (on) {
+                for (t.alternate.lines) |*l| Screen.clearRow(l, t.alternate.cursor.style);
+                t.graphics.removeRows(true, 0, t.alternate.lines.len);
+            }
             if (!on) t.restoreCursor();
         },
         else => {},
@@ -712,9 +781,13 @@ fn eraseDisplay(t: *Terminal, what: u16) void {
             for (s.lines[0..c.y]) |*l| Screen.clearRow(l, c.style);
             Screen.clearCells(&s.lines[c.y], 0, c.x + 1, c.style);
         },
-        2 => for (s.lines) |*l| Screen.clearRow(l, c.style),
+        2 => {
+            for (s.lines) |*l| Screen.clearRow(l, c.style);
+            t.graphics.removeRows(t.on_alternate, s.firstNumber(), s.firstNumber() + s.lines.len);
+        },
         3 => {
             s.history.clear(s.gpa);
+            t.graphics.forgetBefore(t.on_alternate, s.firstNumber());
             t.scrolled = 0;
         },
         else => {},
@@ -833,6 +906,81 @@ pub fn dcs(t: *Terminal, data: []const u8) !void {
         };
         try t.respond("\x1bP1$r{d} q\x1b\\", .{shape});
     } else try t.respond("\x1bP0$r\x1b\\", .{});
+}
+
+pub fn apc(t: *Terminal, data: []const u8) !void {
+    if (data.len == 0 or data[0] != 'G') return;
+    const split = std.mem.findScalar(u8, data, ';') orelse data.len;
+    var c = Graphics.Command.parse(data[1..split]) catch return;
+    const g = &t.graphics;
+    // The other pieces of a picture come without an action.
+    if (c.action != 0) g.stopLoading();
+    if (g.loading) |l| {
+        c.id = l.command.id;
+        c.number = l.command.number;
+        c.placement = l.command.placement;
+        c.quiet = @max(c.quiet, l.command.quiet);
+    }
+    const outcome = t.runGraphics(&c, data[@min(split + 1, data.len)..]);
+    const complete = outcome catch |err| blk: {
+        g.stopLoading();
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        break :blk true;
+    };
+    if (!complete or c.id == 0 and c.number == 0) return;
+    if (c.quiet >= 2 or c.quiet == 1 and !std.meta.isError(outcome)) return;
+    try t.respond("\x1b_G", .{});
+    if (c.id != 0) try t.respond("i={d}", .{c.id});
+    if (c.number != 0) try t.respond("{s}I={d}", .{ if (c.id != 0) "," else "", c.number });
+    if (c.placement != 0) try t.respond(",p={d}", .{c.placement});
+    const text = if (outcome) |_| "OK" else |err| Graphics.message(err);
+    try t.respond(";{s}\x1b\\", .{text});
+}
+
+/// Returns whether there is something to answer.
+fn runGraphics(t: *Terminal, c: *Graphics.Command, payload: []const u8) Graphics.Error!bool {
+    const g = &t.graphics;
+    const s = t.screen();
+    switch (c.action) {
+        0, 't', 'T', 'q' => {
+            const start = try g.receive(c.*, payload) orelse return false;
+            const picture = try g.load(start);
+            g.stopLoading();
+            if (start.action == 'q') {
+                t.gpa.free(picture.pixels);
+                return true;
+            }
+            const id = try g.add(start, picture);
+            // Pictures with a number get to know their id.
+            if (c.number != 0) c.id = id;
+            if (start.action == 'T') try t.place(start, id);
+            return true;
+        },
+        'p' => {
+            const id = g.find(c.*) orelse return error.NotFound;
+            c.id = id;
+            try t.place(c.*, id);
+            return true;
+        },
+        'd' => {
+            g.delete(c.*, t.on_alternate, s.firstNumber(), s.lines.len, .{ s.cursor.x, s.cursor.y });
+            return false;
+        },
+        else => return error.Unsupported,
+    }
+}
+
+fn place(t: *Terminal, c: Graphics.Command, id: u32) Graphics.Error!void {
+    const s = t.screen();
+    t.graphics.forgetBefore(t.on_alternate, s.history.dropped);
+    const cols, const rows = try t.graphics.place(c, id, t.cell, .{
+        .alternate = t.on_alternate,
+        .col = s.cursor.x,
+        .row = s.firstNumber() + s.cursor.y,
+    });
+    if (c.virtual or c.keep_cursor) return;
+    for (1..rows) |_| try t.lineFeed();
+    t.setColumn(s.cursor.x + cols);
 }
 
 pub fn osc(t: *Terminal, data: []const u8) !void {
@@ -1052,10 +1200,75 @@ test "resizing does not bring back what was cleared" {
     try expectText(&t, "$|\n\n\n");
 }
 
+test "pictures" {
+    var t: Terminal = try .init(testing.allocator, 10, 4);
+    defer t.deinit();
+    t.cell = .{ 1, 2 };
+    // Asked before device attributes, to tell whether there is support.
+    try t.feed("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[14t");
+    try testing.expectEqualStrings("\x1b_Gi=31;OK\x1b\\\x1b[6;2;1t\x1b[4;8;10t", t.reply.items);
+    try testing.expectEqual(0, t.graphics.images.count());
+
+    // Three by four pixels, in pieces.
+    t.reply.clearRetainingCapacity();
+    try t.feed("a\x1b_Ga=T,f=24,s=3,v=4,i=5,p=2,m=1;" ++ "/wAA/wAA/wAA/wAA/wAA/wAA" ++ "\x1b\\\x1b_Gm=0;" ++ "AP8AAP8AAP8AAP8AAP8AAP8A" ++ "\x1b\\b");
+    try testing.expectEqualStrings("\x1b_Gi=5,p=2;OK\x1b\\", t.reply.items);
+    try expectText(&t, "a\n    b|\n\n");
+    const p = &t.graphics.placements.items[0];
+    try testing.expectEqual([2]usize{ 1, 0 }, .{ p.col, p.row });
+    try testing.expectEqual(2, p.rows);
+    const scaled = (try t.graphics.scaledTo(p, 3, 4)).?;
+    try testing.expectEqual([4]u8{ 255, 0, 0, 255 }, scaled.pixels[5]);
+    try testing.expectEqual([4]u8{ 0, 255, 0, 255 }, scaled.pixels[6]);
+
+    // It keeps its number in the history, and moves with the text.
+    try t.feed("\r\n\n\n\n");
+    try testing.expect(p.covers(false, 0) and t.primary.firstNumber() == 2);
+    try t.resize(5, 4);
+    try testing.expectEqual(0, t.graphics.placements.items[0].row);
+    try t.feed("\x1b[3J");
+    try testing.expectEqual(0, t.graphics.placements.items.len);
+    try testing.expectEqual(1, t.graphics.images.count());
+
+    // Scrolling in the alternate screen cuts them off.
+    try t.feed("\x1b[?1049h\x1b[H\x1b_Ga=p,i=5,q=1,C=1\x1b\\\x1b[S");
+    try testing.expectEqual(1, t.graphics.placements.items[0].skipped);
+    try testing.expect(t.graphics.placements.items[0].covers(true, 0) and !t.graphics.placements.items[0].covers(true, 1));
+    try t.feed("\x1b[S");
+    try testing.expectEqual(0, t.graphics.placements.items.len);
+
+    t.reply.clearRetainingCapacity();
+    try t.feed("\x1b_Ga=d,d=I,i=5\x1b\\\x1b_Ga=p,i=5\x1b\\\x1b_Ga=p,i=5,q=2\x1b\\");
+    try testing.expectEqual(0, t.graphics.images.count());
+    try testing.expectEqualStrings("\x1b_Gi=5;ENOENT:no such image\x1b\\", t.reply.items);
+    // Zlib, by number, which is answered with an id.
+    t.reply.clearRetainingCapacity();
+    try t.feed("\x1b_Ga=t,I=9,f=24,o=z,s=1,v=1;eJxjYGAAAAADAAE=\x1b\\");
+    try testing.expectEqualStrings("\x1b_Gi=2147483648,I=9;OK\x1b\\", t.reply.items);
+}
+
+test "clusters do not run out" {
+    var t: Terminal = try .init(testing.allocator, 4, 2);
+    defer t.deinit();
+    const Marks = struct {
+        fn at(n: usize) u21 {
+            return @intCast(0xFE00 + n % 16);
+        }
+    };
+    for (0..70_000) |i| {
+        try t.feed("\ra");
+        for ([_]usize{ i >> 16, i >> 12, i >> 8, i >> 4, i }) |n| try t.print(Marks.at(n));
+    }
+    const marks = t.cluster(t.primary.lines[0].cells[0].cluster);
+    try testing.expectEqual(5, marks.len);
+    try testing.expectEqual(Marks.at(69_999), marks[4]);
+    try testing.expect(t.cluster_epoch > 0);
+}
+
 test "random input" {
     var prng: std.Random.DefaultPrng = .init(1);
     const random = prng.random();
-    const pieces = [_][]const u8{ "\x1b[", "\x1b]", "\x1b", ";", ":", "?", "9", "38", "漢", "e\u{301}", "🚀", "\u{FE0F}", "\n", "\t", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?6h", "\x1b[2;4r", "\x1b[99999", "text text", "\x1b[?7l", "\x1b[4h", "\u{200D}", "🇦" };
+    const pieces = [_][]const u8{ "\x1b[", "\x1b]", "\x1b", ";", ":", "?", "9", "38", "漢", "e\u{301}", "🚀", "\u{FE0F}", "\n", "\t", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?6h", "\x1b[2;4r", "\x1b[99999", "text text", "\x1b[?7l", "\x1b[4h", "\u{200D}", "🇦", "\x1b_Ga=T,s=1,v=2,f=24,c=2,r=3;AAAAAAAA\x1b\\", "\x1b_Ga=T,s=2,v=1,f=24,i=1,U=1;AAAAAAAA\x1b\\", "\x1b_Ga=d,d=C\x1b\\", "\x1b[M", "\x1b[L", "\x1bM", "\x1b[H" };
     for (0..200) |_| {
         var t: Terminal = try .init(testing.allocator, random.intRangeAtMost(usize, 1, 12), random.intRangeAtMost(usize, 1, 6));
         defer t.deinit();
@@ -1068,6 +1281,12 @@ test "random input" {
                 try t.feed(&.{random.intRangeAtMost(u8, 0x20, 0x7E)});
             }
             for (0..t.screen().lines.len) |y| _ = t.visibleRow(y);
+            for (t.graphics.placements.items) |p| {
+                if (p.virtual) continue;
+                try testing.expect(p.rows > 0 and p.rows + p.skipped <= 3);
+                const s = if (p.alternate) &t.alternate else &t.primary;
+                try testing.expect(p.row < s.firstNumber() + @max(s.lines.len, 6 + 3));
+            }
         }
     }
 }

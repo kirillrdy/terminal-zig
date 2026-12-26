@@ -5,7 +5,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const Buffer = @import("wayland.zig").Buffer;
+const Graphics = @import("Graphics.zig");
 const Library = @import("font/Library.zig");
+const png = @import("font/png.zig");
 const Screen = @import("Screen.zig");
 const Selection = @import("Selection.zig");
 const Tab = @import("Tab.zig");
@@ -59,7 +61,7 @@ pub fn draw(r: *Renderer, t: *Terminal, b: *Buffer, view: View) !?[2]usize {
     const screen = t.screen();
     const count = screen.lines.len;
 
-    const looks = .{ t.colors, t.modes.reverse_screen, metrics, r.padding, r.bar_height, view.tabs[view.active].id, b.width, b.height, screen.cols, count };
+    const looks = .{ t.colors, t.modes.reverse_screen, metrics, r.padding, r.bar_height, view.tabs[view.active].id, b.width, b.height, screen.cols, count, t.cluster_epoch };
     var hasher: std.hash.Wyhash = .init(0);
     std.hash.autoHashStrat(&hasher, looks, .Deep);
     const seed = hasher.final();
@@ -110,11 +112,12 @@ pub fn draw(r: *Renderer, t: *Terminal, b: *Buffer, view: View) !?[2]usize {
         var h: std.hash.Wyhash = .init(seed);
         h.update(std.mem.asBytes(&state));
         h.update(std.mem.sliceAsBytes(row.cells));
+        hashPictures(&h, t, row.cells, t.rowNumber(y));
         const hash = h.final();
 
         const start = r.bar_height + r.padding + y * metrics.height;
         if (b.rows.items[y + 2] != hash) {
-            try r.drawRow(t, b, row.cells, start, cursor, selected);
+            try r.drawRow(t, b, row.cells, t.rowNumber(y), start, cursor, selected);
             b.rows.items[y + 2] = hash;
         }
         if (r.shown.items[y + 2] != hash) {
@@ -308,7 +311,53 @@ fn resolve(t: *const Terminal, color: Screen.Color, default: u24) u24 {
     };
 }
 
-fn drawRow(r: *Renderer, t: *Terminal, b: *Buffer, cells: []const Cell, top: usize, cursor: ?Cursor, selected: [2]usize) !void {
+fn hashPictures(h: *std.hash.Wyhash, t: *const Terminal, cells: []const Cell, number: usize) void {
+    const g = &t.graphics;
+    for (g.placements.items) |*p| if (p.covers(t.on_alternate, number)) {
+        std.hash.autoHash(h, .{ p.serial, number - p.row + p.skipped });
+    };
+    if (g.placements.items.len == 0) return;
+    for (cells) |cell| if (cell.cp == Graphics.placeholder) return std.hash.autoHash(h, g.changes);
+}
+
+/// Draws the pictures which cover a row, either those below or above the text.
+fn drawPictures(r: *Renderer, t: *Terminal, canvas: Canvas, number: usize, above: bool) !void {
+    const metrics = r.library.metrics;
+    const end = r.padding + t.screen().cols * metrics.width;
+    for (t.graphics.placements.items) |*p| {
+        if (!p.covers(t.on_alternate, number) or (p.z >= 0) != above) continue;
+        const picture = try t.graphics.scaledTo(p, toPixels(p.size[0], metrics.width), toPixels(p.size[1], metrics.height)) orelse continue;
+        const left = r.padding + p.col * metrics.width + toPixels(p.offset[0], metrics.width);
+        const rows_above = number - p.row + p.skipped;
+        const top = @as(isize, @intCast(canvas.top + toPixels(p.offset[1], metrics.height))) - @as(isize, @intCast(rows_above * metrics.height));
+        canvas.drawPicture(picture, @intCast(left), top, r.padding, end);
+    }
+}
+
+fn toPixels(cells: f32, size: usize) usize {
+    return @intFromFloat(@round(cells * @as(f32, @floatFromInt(size))));
+}
+
+/// Draws one cell of a picture, which is in the middle of the cells it is given.
+fn drawTile(r: *Renderer, t: *Terminal, canvas: Canvas, tile: Graphics.Tile, cell_left: usize) !void {
+    const metrics = r.library.metrics;
+    const p = tile.find(&t.graphics) orelse return;
+    const box: [2]f32 = .{ p.size[0] * @as(f32, @floatFromInt(metrics.width)), p.size[1] * @as(f32, @floatFromInt(metrics.height)) };
+    const size: [2]f32 = .{ @floatFromInt(p.source.width), @floatFromInt(p.source.height) };
+    const scale = @min(box[0] / size[0], box[1] / size[1]);
+    const width: usize = @intFromFloat(@max(1, @round(size[0] * scale)));
+    const height: usize = @intFromFloat(@max(1, @round(size[1] * scale)));
+    const picture = try t.graphics.scaledTo(p, width, height) orelse return;
+    const inset: [2]isize = .{
+        @intFromFloat(@max(0, box[0] - @as(f32, @floatFromInt(width))) / 2),
+        @intFromFloat(@max(0, box[1] - @as(f32, @floatFromInt(height))) / 2),
+    };
+    const left = @as(isize, @intCast(cell_left)) - @as(isize, @intCast(tile.col * metrics.width)) + inset[0];
+    const top = @as(isize, @intCast(canvas.top)) - @as(isize, @intCast(tile.row * metrics.height)) + inset[1];
+    canvas.drawPicture(picture, left, top, cell_left, cell_left + metrics.width);
+}
+
+fn drawRow(r: *Renderer, t: *Terminal, b: *Buffer, cells: []const Cell, number: usize, top: usize, cursor: ?Cursor, selected: [2]usize) !void {
     const metrics = r.library.metrics;
     const canvas: Canvas = .{ .pixels = b.pixels(), .width = b.width, .top = top, .bottom = @min(top + metrics.height, b.height) };
     if (canvas.top >= canvas.bottom) return;
@@ -322,7 +371,16 @@ fn drawRow(r: *Renderer, t: *Terminal, b: *Buffer, cells: []const Cell, top: usi
         const left = r.padding + x * metrics.width;
         canvas.fill(left, top, left + metrics.width, top + metrics.height, colors.bg);
     }
+    try r.drawPictures(t, canvas, number, false);
+    var previous: ?Graphics.Tile = null;
     for (cells[0..@min(cells.len, cols)], 0..) |cell, x| {
+        if (cell.cp == Graphics.placeholder) {
+            const tile: Graphics.Tile = .of(cell, t.cluster(cell.cluster), previous);
+            previous = tile;
+            try r.drawTile(t, canvas, tile, r.padding + x * metrics.width);
+            continue;
+        }
+        previous = null;
         if (cell.width == .tail) continue;
         const style = cell.style;
         const colors = look(t, style, x >= selected[0] and x < selected[1], covers(cursor, cells, x));
@@ -345,6 +403,7 @@ fn drawRow(r: *Renderer, t: *Terminal, b: *Buffer, cells: []const Cell, top: usi
         if (style.strike) canvas.fill(left, top + metrics.strike, right, top + metrics.strike + metrics.line, colors.fg);
         if (style.overline) canvas.fill(left, top, right, top + metrics.line, colors.fg);
     }
+    try r.drawPictures(t, canvas, number, true);
     const c = cursor orelse return;
     const color = t.colors.cursor orelse if (t.modes.reverse_screen) t.colors.bg else t.colors.fg;
     const left = r.padding + c.x * metrics.width;
@@ -441,6 +500,21 @@ const Canvas = struct {
         }
     }
 
+    /// Only between two columns of pixels.
+    fn drawPicture(c: Canvas, picture: png.Image, left: isize, top: isize, from: usize, to: usize) void {
+        const start = @max(left, @as(isize, @intCast(from)));
+        const end = @min(left + @as(isize, @intCast(picture.width)), @as(isize, @intCast(@min(to, c.width))));
+        if (start >= end) return;
+        const length: usize = @intCast(end - start);
+        const skip: usize = @intCast(start - left);
+        for (c.top..c.bottom) |y| {
+            const row = @as(isize, @intCast(y)) - top;
+            if (row < 0 or row >= picture.height) continue;
+            const out = c.pixels[y * c.width + @as(usize, @intCast(start)) ..][0..length];
+            for (out, picture.pixels[@as(usize, @intCast(row)) * picture.width + skip ..][0..length]) |*pixel, p| pixel.* = over(@truncate(pixel.*), p);
+        }
+    }
+
     fn underline(c: Canvas, kind: Screen.Underline, left: usize, right: usize, top: usize, line: usize, color: u24) void {
         switch (kind) {
             .none => {},
@@ -529,6 +603,16 @@ test Bar {
             try std.testing.expectEqual(Bar.Target{ .tab = i, .close = false }, bar.at(bar.left(i)));
         }
     };
+}
+
+test "pictures are cut off at the edges" {
+    var pixels: [4 * 4]u32 = @splat(0);
+    const canvas: Canvas = .{ .pixels = &pixels, .width = 4, .top = 1, .bottom = 3 };
+    const picture: png.Image = .{ .width = 3, .height = 3, .pixels = &@as([9][4]u8, @splat(.{ 1, 2, 3, 255 })) };
+    canvas.drawPicture(picture, -1, 0, 0, 4);
+    canvas.drawPicture(picture, 3, 2, 0, 4);
+    const x = 0x010203;
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0, x, x, 0, 0, x, x, 0, x, 0, 0, 0, 0 }, &pixels);
 }
 
 test mix {

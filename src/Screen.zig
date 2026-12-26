@@ -231,8 +231,9 @@ fn clampCursors(s: *Screen) void {
     }
 }
 
-/// Breaks all lines again to fit the new width.
-pub fn resize(s: *Screen, cols: usize, rows: usize) !void {
+/// Breaks all lines again to fit the new width. Updates `marks`, which are
+/// numbers of rows.
+pub fn resize(s: *Screen, cols: usize, rows: usize, marks: []const *usize) !void {
     var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
     defer arena_state.deinit();
     var wrapper: Wrapper = .{ .arena = arena_state.allocator(), .cols = cols };
@@ -244,9 +245,15 @@ pub fn resize(s: *Screen, cols: usize, rows: usize) !void {
     const was_full = last + 1 == s.lines.len;
     var top: usize = 0;
     var cursor: ?[2]usize = null;
-    for (0..s.history.len()) |i| _ = try wrapper.add(s.history.at(i).*, null);
+    // Where each row starts now.
+    const starts = try wrapper.arena.alloc(usize, s.history.len() + last + 1);
+    for (0..s.history.len()) |i| {
+        starts[i] = wrapper.rows.items.len;
+        _ = try wrapper.add(s.history.at(i).*, null);
+    }
     for (s.lines[0 .. last + 1], 0..) |l, y| {
         if (y == 0) top = wrapper.rows.items.len;
+        starts[s.history.len() + y] = wrapper.rows.items.len;
         if (y == s.cursor.y) {
             cursor = try wrapper.add(l, s.cursor.x + @intFromBool(s.cursor.pending_wrap));
         } else _ = try wrapper.add(l, null);
@@ -270,6 +277,11 @@ pub fn resize(s: *Screen, cols: usize, rows: usize) !void {
         to.wrapped = from.wrapped;
     }
 
+    for (marks) |mark| {
+        const i = mark.* -| s.history.dropped;
+        const known = @min(i, starts.len - 1);
+        mark.* = s.history.dropped + starts[known] + (i - known);
+    }
     s.history.clear(s.gpa);
     s.history.rows.deinit(s.gpa);
     s.history = history;

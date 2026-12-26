@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Graphics = @import("Graphics.zig");
 const Screen = @import("Screen.zig");
 const Terminal = @import("Terminal.zig");
 
@@ -84,8 +85,9 @@ pub fn text(s: Selection, gpa: Allocator, t: *Terminal) ![]const u8 {
         if (start < end) for (row.cells[start..end]) |cell| {
             if (cell.width == .tail) continue;
             var buf: [4]u8 = undefined;
-            const cp: u21 = if (cell.cp == 0) ' ' else cell.cp;
-            for ([_][]const u21{ &.{cp}, t.cluster(cell.cluster) }) |characters| for (characters) |c| {
+            const picture = cell.cp == Graphics.placeholder;
+            const cp: u21 = if (cell.cp == 0 or picture) ' ' else cell.cp;
+            for ([_][]const u21{ &.{cp}, if (picture) &.{} else t.cluster(cell.cluster) }) |characters| for (characters) |c| {
                 const n = std.unicode.utf8Encode(c, &buf) catch continue;
                 try out.appendSlice(gpa, buf[0..n]);
             };
