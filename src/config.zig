@@ -3,12 +3,13 @@
 pub const font_size = 12; // points
 /// The first of these that is installed is used, unless --font names another.
 pub const fonts = [_][]const u8{
-    "jetbrains mono",   "jetbrainsmono nerd font mono", "fira code",       "cascadia mono",
-    "dejavu sans mono", "adwaita mono",                 "liberation mono", "noto sans mono",
+    "jetbrains mono", "jetbrainsmono nerd font mono", "jetbrainsmono nfm", "fira code",
+    "cascadia mono",  "dejavu sans mono",             "adwaita mono",      "liberation mono",
+    "noto sans mono", "menlo",
 };
 /// Tried first, in this order, for characters which the font lacks.
-pub const fallback_fonts = [_][]const u8{ "dejavu sans mono", "dejavu sans", "noto sans mono cjk jp", "freemono", "unifont" };
-pub const emoji_font = "noto color emoji";
+pub const fallback_fonts = [_][]const u8{ "dejavu sans mono", "dejavu sans", "noto sans mono cjk jp", "freemono", "unifont", "menlo", "apple symbols", "hiragino sans gb" };
+pub const emoji_fonts = [_][]const u8{ "noto color emoji", "apple color emoji" };
 
 pub const columns = 100;
 pub const rows = 30;

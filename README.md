@@ -1,12 +1,13 @@
 # terminal
 
-A small Wayland terminal emulator written from scratch in Zig. Zero dependencies, not even libc: the Wayland
-client, keyboard layouts, font rendering and terminal emulation are all here, on top of Zig's standard library.
+A small terminal emulator for Wayland and macOS, written from scratch in Zig. Zero dependencies, on Linux not even
+libc: the Wayland client, keyboard layouts, font rendering and terminal emulation are all here, on top of Zig's standard library.
 
     zig build -Doptimize=safe
     zig-out/bin/terminal
 
-Needs Linux, a Wayland compositor and Zig 0.17.1.
+Needs Zig 0.17.1, and either Linux with a Wayland compositor or macOS. On macOS the window comes from AppKit, called
+from Zig through the Objective-C runtime.
 
 ## What it does
 
@@ -39,6 +40,16 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 | Click on a tab, on its cross | go to it, close it; middle click also closes |
 | Ctrl+Shift+N | new window in the same directory |
 
+On macOS these work too. The left option key is alt, and the right one types the further characters of a key.
+
+| | |
+| --- | --- |
+| Cmd+C, Cmd+V | copy, paste |
+| Cmd+plus, minus, 0 | font size |
+| Cmd+T, Cmd+W, Cmd+N | open a tab, close it, new window |
+| Cmd+1 to Cmd+8, Cmd+9 | go to a tab, to the last one |
+| Cmd+Shift+[, Cmd+Shift+] | previous tab, next tab |
+
 ## Configuration
 
 `--font NAME` and `--size POINTS`. Everything else is in [src/config.zig](src/config.zig): edit it and rebuild.
@@ -49,7 +60,9 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 | --- | --- |
 | `App.zig` | event loop, tabs, shortcuts, mouse, clipboard |
 | `Tab.zig` | one shell with its terminal |
+| `platform.zig` | what the windows of both systems have in common |
 | `wayland.zig` | window, input and clipboard over the Wayland socket |
+| `cocoa.zig` | the same on macOS, with AppKit |
 | `Pty.zig` | runs the shell |
 | `Parser.zig` | splits output into text and escape sequences |
 | `Terminal.zig`, `Screen.zig` | what the sequences do; cells, scrollback, wrapping |

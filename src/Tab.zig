@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux;
+const posix = std.posix;
 const Pty = @import("Pty.zig");
 const Selection = @import("Selection.zig");
 const Terminal = @import("Terminal.zig");
@@ -62,9 +62,9 @@ pub fn flush(tab: *Tab) void {
     const text = tab.to_program.items;
     var sent: usize = 0;
     while (sent < text.len) {
-        const rc = linux.write(tab.pty.fd, text[sent..].ptr, text.len - sent);
-        switch (linux.errno(rc)) {
-            .SUCCESS => sent += rc,
+        const rc = posix.system.write(tab.pty.fd, text[sent..].ptr, text.len - sent);
+        switch (posix.errno(rc)) {
+            .SUCCESS => sent += @intCast(rc),
             .INTR => {},
             else => break,
         }

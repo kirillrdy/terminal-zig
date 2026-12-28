@@ -3,33 +3,15 @@
 
 const std = @import("std");
 const Keymap = @import("Keymap.zig");
+const platform = @import("platform.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const linux = std.os.linux;
 const posix = std.posix;
 
-pub const Event = union(enum) {
-    resize,
-    frame,
-    close,
-    focus: bool,
-    /// These come in order with the keys, as many can arrive at once. The keymap is for the receiver to free.
-    keymap: Keymap,
-    modifiers: struct { active: Keymap.Modifiers, layout: u32 },
-    /// Keys use the numbers of the keymap.
-    key: struct { code: u32, pressed: bool },
-    pointer: struct { x: f32, y: f32 },
-    pointer_left,
-    button: struct { code: u32, pressed: bool },
-    scroll: struct { clicks: f32, pixels: f32 },
-    /// Another program wants what we copied.
-    send: struct { fd: posix.fd_t, selection: Selection },
-};
-
-pub const Selection = enum(u1) { clipboard, primary };
-
-/// As numbered by the cursor shape protocol.
-pub const Cursor = enum(u32) { pointer = 4, text = 9 };
+const Event = platform.Event;
+const Selection = platform.Selection;
+const Cursor = platform.Cursor;
 
 pub const Buffer = struct {
     id: u32,
@@ -43,7 +25,21 @@ pub const Buffer = struct {
     pub fn pixels(b: *Buffer) []u32 {
         return @ptrCast(b.memory);
     }
+
+    /// From one row to the next, in pixels.
+    pub fn stride(b: *const Buffer) usize {
+        return b.width;
+    }
 };
+
+pub fn explain(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.NoWaylandDisplay => "cannot connect to a Wayland compositor",
+        error.UnsupportedCompositor => "the compositor lacks xdg_wm_base",
+        error.WaylandDisconnected => "the compositor closed the connection",
+        else => null,
+    };
+}
 
 const text_types = [_][]const u8{ "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT" };
 
@@ -303,6 +299,10 @@ pub const Window = struct {
         try w.request(s.device, r.set_selection, .{ s.source, w.serial });
     }
 
+    pub fn copied(w: *const Window, which: Selection) []const u8 {
+        return w.selections[@backingInt(which)].copied;
+    }
+
     /// Returns a file from which the text can be read, once it arrives.
     pub fn paste(w: *Window, which: Selection) !?posix.fd_t {
         const s = &w.selections[@backingInt(which)];
@@ -359,7 +359,7 @@ pub const Window = struct {
 
     const max_fds = 28;
 
-    pub fn flush(w: *Window) !void {
+    fn flush(w: *Window) !void {
         var sent: usize = 0;
         while (sent < w.out.items.len) {
             const fds = w.out_fds.items[0..@min(w.out_fds.items.len, max_fds)];
@@ -404,8 +404,17 @@ pub const Window = struct {
         try w.receive();
     }
 
+    /// Waits for one of the files, and adds what happened to the window to `events`. The first
+    /// file is for the window to choose.
+    pub fn waitForEvents(w: *Window, polls: []posix.pollfd, timeout_ms: i32, _: platform.Redraw) !void {
+        try w.flush();
+        polls[0] = .{ .fd = w.fd, .events = posix.POLL.IN };
+        _ = try posix.poll(polls, timeout_ms);
+        if (polls[0].revents != 0) try w.receive();
+    }
+
     /// Reads what has arrived and adds to `events`.
-    pub fn receive(w: *Window) !void {
+    fn receive(w: *Window) !void {
         try w.in.ensureUnusedCapacity(w.gpa, 16 * 1024);
         const space = w.in.unusedCapacitySlice();
         var control: [Io.net.cmsg.space(max_fds * 4)]u8 align(@alignOf(linux.cmsghdr)) = undefined;

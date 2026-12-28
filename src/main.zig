@@ -1,5 +1,6 @@
 const std = @import("std");
 const App = @import("App.zig");
+const platform = @import("platform.zig");
 const Library = @import("font/Library.zig");
 const config = @import("config.zig");
 
@@ -55,10 +56,10 @@ pub fn main(init: std.process.Init) !void {
         .own_argv = try own_argv.toOwnedSliceSentinel(arena, null),
     }) catch |err| switch (err) {
         error.ProgramNotFound => std.process.fatal("cannot find the program {s}", .{argv.items[0]}),
-        error.NoWaylandDisplay => std.process.fatal("cannot connect to a Wayland compositor", .{}),
-        error.UnsupportedCompositor => std.process.fatal("the compositor lacks xdg_wm_base", .{}),
-        error.WaylandDisconnected => std.process.fatal("the compositor closed the connection", .{}),
-        else => |e| return e,
+        else => |e| {
+            if (platform.explain(e)) |text| std.process.fatal("{s}", .{text});
+            return e;
+        },
     };
 }
 

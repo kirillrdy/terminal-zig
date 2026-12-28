@@ -4,7 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
-const Buffer = @import("wayland.zig").Buffer;
+const Buffer = @import("platform.zig").Buffer;
 const Graphics = @import("Graphics.zig");
 const Library = @import("font/Library.zig");
 const png = @import("font/png.zig");
@@ -238,7 +238,7 @@ fn widthInTitle(cp: u21) usize {
 
 fn drawBar(r: *Renderer, t: *const Terminal, b: *Buffer, bar: Bar, view: View) !void {
     const metrics = r.library.metrics;
-    const canvas: Canvas = .{ .pixels = b.pixels(), .width = b.width, .top = 0, .bottom = @min(bar.height, b.height) };
+    const canvas: Canvas = .{ .pixels = b.pixels(), .stride = b.stride(), .width = b.width, .top = 0, .bottom = @min(bar.height, b.height) };
     const background = mix(t.colors.bg, t.colors.fg, 14);
     canvas.fill(0, 0, b.width, bar.height, background);
     const top = bar.padding;
@@ -369,7 +369,7 @@ fn drawTile(r: *Renderer, t: *Terminal, canvas: Canvas, tile: Graphics.Tile, cel
 
 fn drawRow(r: *Renderer, t: *Terminal, b: *Buffer, cells: []const Cell, number: usize, top: usize, cursor: ?Cursor, selected: [2]usize, linked: [2]usize) !void {
     const metrics = r.library.metrics;
-    const canvas: Canvas = .{ .pixels = b.pixels(), .width = b.width, .top = top, .bottom = @min(top + metrics.height, b.height) };
+    const canvas: Canvas = .{ .pixels = b.pixels(), .stride = b.stride(), .width = b.width, .top = top, .bottom = @min(top + metrics.height, b.height) };
     if (canvas.top >= canvas.bottom) return;
     const cols = t.screen().cols;
     const blank: Cell = .{};
@@ -446,6 +446,8 @@ fn covers(cursor: ?Cursor, cells: []const Cell, x: usize) bool {
 /// One row of cells in a buffer. Nothing is drawn outside of it.
 const Canvas = struct {
     pixels: []u32,
+    /// From one row of pixels to the next.
+    stride: usize,
     width: usize,
     top: usize,
     bottom: usize,
@@ -453,7 +455,7 @@ const Canvas = struct {
     fn fill(c: Canvas, left: usize, top: usize, right: usize, bottom: usize, color: u24) void {
         const start = @min(left, c.width);
         const end = @min(right, c.width);
-        for (@min(top, c.bottom)..@min(bottom, c.bottom)) |y| @memset(c.pixels[y * c.width ..][start..end], color);
+        for (@min(top, c.bottom)..@min(bottom, c.bottom)) |y| @memset(c.pixels[y * c.stride ..][start..end], color);
     }
 
     fn fillRounded(c: Canvas, left: usize, top: usize, right: usize, bottom: usize, max_radius: usize, color: u24) void {
@@ -486,7 +488,7 @@ const Canvas = struct {
     }
 
     fn blend(c: Canvas, x: usize, y: usize, color: u24, covered: f32) void {
-        const pixel = &c.pixels[y * c.width + x];
+        const pixel = &c.pixels[y * c.stride + x];
         pixel.* = mix(@truncate(pixel.*), color, @intFromFloat(@round(std.math.clamp(covered, 0, 1) * 255)));
     }
 
@@ -502,7 +504,7 @@ const Canvas = struct {
         for (@min(skip_y, end_y)..end_y) |gy| {
             const y: usize = @intCast(top + @as(isize, @intCast(gy)));
             const x: usize = @intCast(left + @as(isize, @intCast(skip_x)));
-            const out = c.pixels[y * c.width + x ..][0 .. end_x - skip_x];
+            const out = c.pixels[y * c.stride + x ..][0 .. end_x - skip_x];
             if (glyph.picture) |picture| {
                 for (out, picture[gy * m.width ..][skip_x..end_x]) |*to, p| to.* = over(@truncate(to.*), p);
             } else {
@@ -523,7 +525,7 @@ const Canvas = struct {
         for (c.top..c.bottom) |y| {
             const row = @as(isize, @intCast(y)) - top;
             if (row < 0 or row >= picture.height) continue;
-            const out = c.pixels[y * c.width + @as(usize, @intCast(start)) ..][0..length];
+            const out = c.pixels[y * c.stride + @as(usize, @intCast(start)) ..][0..length];
             for (out, picture.pixels[@as(usize, @intCast(row)) * picture.width + skip ..][0..length]) |*pixel, p| pixel.* = over(@truncate(pixel.*), p);
         }
     }
@@ -553,7 +555,7 @@ const Canvas = struct {
                         const above: f32 = @floatFromInt(y - base);
                         const covered = @min(above + 1, middle + reach) - @max(above, middle - reach);
                         if (covered <= 0) continue;
-                        const pixel = &c.pixels[y * c.width + x];
+                        const pixel = &c.pixels[y * c.stride + x];
                         pixel.* = mix(@truncate(pixel.*), color, @intFromFloat(@round(covered * 255)));
                     }
                 }
@@ -620,7 +622,7 @@ test Bar {
 
 test "pictures are cut off at the edges" {
     var pixels: [4 * 4]u32 = @splat(0);
-    const canvas: Canvas = .{ .pixels = &pixels, .width = 4, .top = 1, .bottom = 3 };
+    const canvas: Canvas = .{ .pixels = &pixels, .stride = 4, .width = 4, .top = 1, .bottom = 3 };
     const picture: png.Image = .{ .width = 3, .height = 3, .pixels = &@as([9][4]u8, @splat(.{ 1, 2, 3, 255 })) };
     canvas.drawPicture(picture, -1, 0, 0, 4);
     canvas.drawPicture(picture, 3, 2, 0, 4);
@@ -638,7 +640,7 @@ test "curly underlines are equally thick everywhere and stay inside the row" {
     for ([_][2]usize{ .{ 10, 1 }, .{ 19, 2 }, .{ 38, 3 } }) |case| {
         const width, const line = case;
         var pixels: [38 * 20]u32 = @splat(0);
-        const canvas: Canvas = .{ .pixels = pixels[0 .. width * 20], .width = width, .top = 0, .bottom = 18 };
+        const canvas: Canvas = .{ .pixels = pixels[0 .. width * 20], .stride = width, .width = width, .top = 0, .bottom = 18 };
         canvas.underline(.curly, 0, width, 15, line, 0xFFFFFF);
         for (0..width) |x| {
             var sum: usize = 0;

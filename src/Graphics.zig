@@ -4,7 +4,9 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux;
+const builtin = @import("builtin");
+const posix = std.posix;
+const system = posix.system;
 const png = @import("font/png.zig");
 const Screen = @import("Screen.zig");
 const Cell = Screen.Cell;
@@ -258,6 +260,7 @@ pub fn load(g: *Graphics, c: Command) Error!png.Image {
 /// Reads a file or shared memory, and removes it if that is what the program expects.
 fn readFile(arena: Allocator, c: Command, name: []const u8) Error![]const u8 {
     if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.Invalid;
+    if (builtin.os.tag == .macos and c.medium == 's') return readShared(arena, c, name);
     const path = if (c.medium == 's') blk: {
         const base = std.mem.trimStart(u8, name, "/");
         if (base.len == 0 or std.mem.findScalar(u8, base, '/') != null or std.mem.eql(u8, base, "..")) return error.Invalid;
@@ -265,39 +268,68 @@ fn readFile(arena: Allocator, c: Command, name: []const u8) Error![]const u8 {
     } else try arena.dupeSentinel(u8, name, 0);
 
     // Opening a pipe must not wait for its other end.
-    const opened = linux.open(path, .{ .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true }, 0);
-    if (linux.errno(opened) != .SUCCESS) return error.BadFile;
-    const fd: linux.fd_t = @intCast(opened);
-    defer _ = linux.close(fd);
-    var info: linux.Statx = undefined;
-    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &info)) != .SUCCESS) return error.BadFile;
-    if (info.mode & linux.S.IFMT != linux.S.IFREG) return error.BadFile;
+    const opened = system.open(path, .{ .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true }, @as(posix.mode_t, 0));
+    if (posix.errno(opened) != .SUCCESS) return error.BadFile;
+    const fd: posix.fd_t = @intCast(opened);
+    defer _ = system.close(fd);
+    const file_size = sizeOfFile(fd) orelse return error.BadFile;
     defer if (c.medium == 's' or c.medium == 't' and isTemporary(path)) {
-        _ = linux.unlink(path);
+        _ = system.unlink(path);
     };
 
-    const available = info.size -| c.file_offset;
+    const available = file_size -| c.file_offset;
     const size = if (c.file_size == 0) available else @min(available, c.file_size);
     if (size > max_total) return error.TooLarge;
     const data = try arena.alloc(u8, @intCast(size));
     var done: usize = 0;
     while (done < data.len) {
-        const rc = linux.pread(fd, data[done..].ptr, data.len - done, @intCast(c.file_offset + done));
-        switch (linux.errno(rc)) {
+        const rc = system.pread(fd, data[done..].ptr, data.len - done, @intCast(c.file_offset + done));
+        switch (posix.errno(rc)) {
             .SUCCESS => if (rc == 0) break,
             .INTR => continue,
             else => return error.BadFile,
         }
-        done += rc;
+        done += @intCast(rc);
     }
     return data[0..done];
+}
+
+/// Of a regular file.
+fn sizeOfFile(fd: posix.fd_t) ?u64 {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var info: linux.Statx = undefined;
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &info)) != .SUCCESS) return null;
+        return if (info.mode & linux.S.IFMT == linux.S.IFREG) info.size else null;
+    }
+    var info: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &info) != 0 or info.mode & std.c.S.IFMT != std.c.S.IFREG) return null;
+    return @intCast(info.size);
+}
+
+/// macOS has no files for shared memory, and it can only be mapped.
+fn readShared(arena: Allocator, c: Command, name: []const u8) Error![]const u8 {
+    const path = try arena.dupeSentinel(u8, name, 0);
+    const fd = std.c.shm_open(path, @bitCast(std.c.O{}), @as(c_int, 0));
+    if (fd < 0) return error.BadFile;
+    defer _ = std.c.close(fd);
+    defer _ = std.c.shm_unlink(path);
+    var info: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &info) != 0 or info.size <= 0) return error.BadFile;
+    const available = @as(u64, @intCast(info.size)) -| c.file_offset;
+    const size = if (c.file_size == 0) available else @min(available, c.file_size);
+    if (size > max_total) return error.TooLarge;
+    const memory = posix.mmap(null, @intCast(info.size), .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0) catch return error.BadFile;
+    defer posix.munmap(memory);
+    return arena.dupe(u8, memory[@min(c.file_offset, memory.len)..][0..@intCast(size)]);
 }
 
 /// Whether a program may have the terminal delete a file.
 fn isTemporary(path: []const u8) bool {
     if (std.mem.find(u8, path, "tty-graphics-protocol") == null) return false;
     if (std.mem.find(u8, path, "/../") != null) return false;
-    return std.mem.startsWith(u8, path, "/tmp/") or std.mem.startsWith(u8, path, "/dev/shm/") or std.mem.startsWith(u8, path, "/var/tmp/");
+    return std.mem.startsWith(u8, path, "/tmp/") or std.mem.startsWith(u8, path, "/dev/shm/") or std.mem.startsWith(u8, path, "/var/tmp/") or
+        std.mem.startsWith(u8, path, "/private/tmp/") or std.mem.startsWith(u8, path, "/var/folders/") or std.mem.startsWith(u8, path, "/private/var/folders/");
 }
 
 /// Takes a picture, and returns its id.

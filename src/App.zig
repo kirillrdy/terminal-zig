@@ -2,18 +2,18 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux;
 const posix = std.posix;
+const system = posix.system;
 const config = @import("config.zig");
 const input = @import("input.zig");
 const Keymap = @import("Keymap.zig");
 const Library = @import("font/Library.zig");
 const Link = @import("Link.zig");
+const platform = @import("platform.zig");
 const Pty = @import("Pty.zig");
 const Renderer = @import("Renderer.zig");
 const Selection = @import("Selection.zig");
 const Tab = @import("Tab.zig");
-const wayland = @import("wayland.zig");
 
 const App = @This();
 
@@ -24,7 +24,7 @@ environ_map: *const std.process.Environ.Map,
 shell: [:0]const u8,
 /// To start another terminal like this one.
 own_argv: [:null]?[*:0]const u8,
-window: *wayland.Window,
+window: *platform.Window,
 library: *Library,
 renderer: Renderer,
 tabs: std.ArrayList(*Tab) = .empty,
@@ -78,11 +78,11 @@ pub const Options = struct {
 pub fn run(init: std.process.Init, library: *Library, options: Options) !void {
     const gpa = init.gpa;
     // Writing to a program which stopped reading is not fatal.
-    const ignore: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
-    _ = linux.sigaction(.PIPE, &ignore, null);
+    const ignore: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
+    posix.sigaction(.PIPE, &ignore, null);
 
     library.setSize(pixelsFromPoints(options.font_size, 120));
-    const window = try wayland.Window.open(
+    const window = try platform.Window.open(
         gpa,
         init.environ_map,
         "terminal",
@@ -114,7 +114,7 @@ fn deinit(app: *App) void {
     app.renderer.deinit();
     if (app.keymap) |*k| k.deinit();
     if (app.pasting) |*p| {
-        _ = linux.close(p.fd);
+        _ = system.close(p.fd);
         p.text.deinit(app.gpa);
     }
     for (app.sending.items) |t| app.endTransfer(t);
@@ -122,8 +122,8 @@ fn deinit(app: *App) void {
 }
 
 fn now() u64 {
-    var t: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &t);
+    var t: posix.timespec = undefined;
+    _ = system.clock_gettime(.MONOTONIC, &t);
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
 }
 
@@ -224,7 +224,6 @@ fn closeEndedTabs(app: *App) !void {
 /// Waits for something to happen, and deals with it.
 fn turn(app: *App) !void {
     try app.window.setCursor(if (app.hover != null or app.link != null) .pointer else .text);
-    try app.window.flush();
 
     const first_tab = 2;
     const tab_count = app.tabs.items.len;
@@ -232,7 +231,6 @@ fn turn(app: *App) !void {
     const sending = app.sending.items.len;
     try app.polls.resize(app.gpa, first_sending + sending);
     const polls = app.polls.items;
-    polls[0] = .{ .fd = app.window.fd, .events = posix.POLL.IN };
     polls[1] = .{ .fd = if (app.pasting) |p| p.fd else -1, .events = posix.POLL.IN };
     for (app.tabs.items, 0..) |t, i| {
         const out: i16 = if (t.to_program.items.len > 0) posix.POLL.OUT else 0;
@@ -240,7 +238,7 @@ fn turn(app: *App) !void {
         polls[first_tab + 2 * i + 1] = .{ .fd = t.pty.pid_fd, .events = posix.POLL.IN };
     }
     for (polls[first_sending..], app.sending.items) |*p, t| p.* = .{ .fd = t.fd, .events = posix.POLL.OUT };
-    _ = try posix.poll(polls, app.timeout());
+    try app.window.waitForEvents(polls, app.timeout(), .{ .context = app, .call = redraw });
 
     // Programs and transfers come before events, which can add to both.
     for (app.tabs.items[0..tab_count], 0..) |t, i| {
@@ -257,7 +255,6 @@ fn turn(app: *App) !void {
     }
     if (polls[1].revents != 0) try app.continuePaste();
 
-    if (polls[0].revents != 0) try app.window.receive();
     while (app.window.events.items.len > 0 and app.running) {
         try app.handle(app.window.events.orderedRemove(0));
         // The next key is for the tab which is then shown.
@@ -271,6 +268,15 @@ fn turn(app: *App) !void {
     try app.closeEndedTabs();
     if (!app.running) return;
     try app.updateLink();
+    try app.draw();
+}
+
+/// Called in the middle of waiting, when no tab may open or close.
+fn redraw(context: *anyopaque) anyerror!void {
+    const app: *App = @ptrCast(@alignCast(context));
+    if (!app.running or app.tabs.items.len == 0) return;
+    try app.resize();
+    for (app.tabs.items) |t| try app.readFromProgram(t);
     try app.draw();
 }
 
@@ -309,8 +315,8 @@ fn readFromProgram(app: *App, from: *Tab) !void {
     // Go on for a while when there is much to read, but not forever.
     const start = now();
     while (now() - start < 8 * ns_per_ms) {
-        const rc = linux.read(from.pty.fd, &buf, buf.len);
-        switch (linux.errno(rc)) {
+        const rc = system.read(from.pty.fd, &buf, buf.len);
+        switch (posix.errno(rc)) {
             .SUCCESS => {},
             .INTR => continue,
             .AGAIN => break,
@@ -320,8 +326,12 @@ fn readFromProgram(app: *App, from: *Tab) !void {
                 break;
             },
         }
-        if (rc == 0) break;
-        try from.terminal.feed(buf[0..rc]);
+        // macOS says so when all programs have closed the terminal.
+        if (rc == 0) {
+            from.ended = true;
+            break;
+        }
+        try from.terminal.feed(buf[0..@intCast(rc)]);
         if (from == app.tab()) app.dirty = true;
     }
 
@@ -349,7 +359,7 @@ fn readFromProgram(app: *App, from: *Tab) !void {
 
 // Events
 
-fn handle(app: *App, event: wayland.Event) !void {
+fn handle(app: *App, event: platform.Event) !void {
     switch (event) {
         .resize => try app.resize(),
         .frame => {},
@@ -386,9 +396,9 @@ fn handle(app: *App, event: wayland.Event) !void {
         .button => |b| try app.button(b.code, b.pressed),
         .scroll => |s| try app.scroll(s.clicks, s.pixels),
         .send => |s| {
-            const nonblocking: u32 = @bitCast(linux.O{ .NONBLOCK = true });
-            _ = linux.fcntl(s.fd, linux.F.SETFL, nonblocking);
-            const text = try app.gpa.dupe(u8, app.window.selections[@backingInt(s.selection)].copied);
+            const nonblocking: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+            _ = system.fcntl(s.fd, posix.F.SETFL, @as(usize, nonblocking));
+            const text = try app.gpa.dupe(u8, app.window.copied(s.selection));
             try app.sending.append(app.gpa, .{ .fd = s.fd, .text = text });
         },
     }
@@ -429,6 +439,7 @@ fn returnToPrompt(app: *App, t: *Tab) void {
 
 /// Returns whether the key was for the terminal itself.
 fn shortcut(app: *App, symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifiers) !bool {
+    if (platform.is_macos and m.super and !symbol.isModifier()) return app.commandShortcut(symbol, latin, m);
     if (try app.tabShortcut(symbol, latin, m)) return true;
     if (m.alt or m.super) return false;
     if (m.control) switch (latin orelse symbol.character() orelse 0) {
@@ -453,6 +464,59 @@ fn shortcut(app: *App, symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifiers) 
         app.dirty = true;
     } else return false;
     return true;
+}
+
+/// What the command key does on macOS. The menu has the rest.
+fn commandShortcut(app: *App, symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifiers) !bool {
+    const count = app.tabs.items.len;
+    if (!m.control and !m.alt) switch (latin orelse symbol.character() orelse 0) {
+        '=', '+' => {
+            try app.zoom(app.font_size + 1);
+            return true;
+        },
+        '[', ']' => |c| if (m.shift) {
+            try app.changeTab((app.active + if (c == '[') count - 1 else 1) % count);
+            return true;
+        },
+        else => |c| if (!m.shift) switch (c) {
+            '-' => {
+                try app.zoom(app.font_size - 1);
+                return true;
+            },
+            '0' => {
+                try app.zoom(config.font_size);
+                return true;
+            },
+            '1'...'9' => {
+                const to = if (c == '9') count - 1 else c - '1';
+                if (to < count) try app.changeTab(to);
+                return true;
+            },
+            'c' => {
+                try app.copySelection(.clipboard);
+                return true;
+            },
+            'v' => {
+                try app.paste(.clipboard);
+                return true;
+            },
+            't' => {
+                try app.openTab(&.{app.shell});
+                return true;
+            },
+            'w' => {
+                app.tab().ended = true;
+                return true;
+            },
+            'n' => {
+                app.tab().pty.spawnTerminal(app.own_argv, app.environ);
+                return true;
+            },
+            else => {},
+        },
+    };
+    // Only programs which ask for them can tell these keys from plain ones.
+    return @as(u5, @bitCast(app.tab().terminal.keyboardFlags())) == 0;
 }
 
 /// Keys which change tabs are left to the program while there is only one.
@@ -646,14 +710,14 @@ fn scroll(app: *App, clicks: f32, pixels: f32) !void {
 
 // Copying and pasting
 
-fn copySelection(app: *App, which: wayland.Selection) !void {
+fn copySelection(app: *App, which: platform.Selection) !void {
     const selection = app.tab().selection orelse return;
     const text = try selection.text(app.gpa, &app.tab().terminal);
     defer app.gpa.free(text);
     if (text.len > 0) try app.window.copy(which, text);
 }
 
-fn paste(app: *App, which: wayland.Selection) !void {
+fn paste(app: *App, which: platform.Selection) !void {
     if (app.pasting != null) return;
     if (try app.window.paste(which)) |fd| app.pasting = .{ .fd = fd, .tab = app.tab() };
 }
@@ -662,15 +726,15 @@ fn continuePaste(app: *App) !void {
     const p = &app.pasting.?;
     var buf: [16 * 1024]u8 = undefined;
     while (true) {
-        const rc = linux.read(p.fd, &buf, buf.len);
-        switch (linux.errno(rc)) {
+        const rc = system.read(p.fd, &buf, buf.len);
+        switch (posix.errno(rc)) {
             .SUCCESS => {},
             .INTR => continue,
             .AGAIN => return,
             else => break,
         }
         if (rc == 0 or p.text.items.len > max_paste) break;
-        try p.text.appendSlice(app.gpa, buf[0..rc]);
+        try p.text.appendSlice(app.gpa, buf[0..@intCast(rc)]);
     }
     defer app.endPaste();
     const to = p.tab;
@@ -684,7 +748,7 @@ fn continuePaste(app: *App) !void {
 
 fn endPaste(app: *App) void {
     const p = &app.pasting.?;
-    _ = linux.close(p.fd);
+    _ = system.close(p.fd);
     p.text.deinit(app.gpa);
     app.pasting = null;
 }
@@ -710,9 +774,9 @@ test appendPasted {
 fn continueTransfer(app: *App, i: usize) void {
     const t = &app.sending.items[i];
     while (t.sent < t.text.len) {
-        const rc = linux.write(t.fd, t.text[t.sent..].ptr, t.text.len - t.sent);
-        switch (linux.errno(rc)) {
-            .SUCCESS => t.sent += rc,
+        const rc = system.write(t.fd, t.text[t.sent..].ptr, t.text.len - t.sent);
+        switch (posix.errno(rc)) {
+            .SUCCESS => t.sent += @intCast(rc),
             .INTR => {},
             .AGAIN => return,
             else => break,
@@ -722,6 +786,6 @@ fn continueTransfer(app: *App, i: usize) void {
 }
 
 fn endTransfer(app: *App, t: Transfer) void {
-    _ = linux.close(t.fd);
+    _ = system.close(t.fd);
     app.gpa.free(t.text);
 }
