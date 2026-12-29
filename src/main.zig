@@ -65,6 +65,7 @@ pub fn main(init: std.process.Init) !void {
 test {
     std.testing.refAllDecls(@This());
     _ = @import("Graphics.zig");
+    _ = @import("Link.zig");
     _ = @import("Renderer.zig");
     _ = @import("Selection.zig");
     _ = @import("font/Cff.zig");

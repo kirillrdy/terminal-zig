@@ -8,6 +8,7 @@ const config = @import("config.zig");
 const input = @import("input.zig");
 const Keymap = @import("Keymap.zig");
 const Library = @import("font/Library.zig");
+const Link = @import("Link.zig");
 const Pty = @import("Pty.zig");
 const Renderer = @import("Renderer.zig");
 const Selection = @import("Selection.zig");
@@ -53,6 +54,8 @@ pointer_in_window: bool = false,
 pointer_on_bar: bool = false,
 /// What it is on in the bar.
 hover: ?Renderer.Bar.Target = null,
+/// Where the link is which a click would open.
+link: ?Selection.Range = null,
 /// Which button the program knows to be held, or 3 for none.
 held: u8 = 3,
 last_click: struct { at: u64 = 0, x: usize = 0, y: usize = 0, count: u8 = 0 } = .{},
@@ -220,7 +223,7 @@ fn closeEndedTabs(app: *App) !void {
 
 /// Waits for something to happen, and deals with it.
 fn turn(app: *App) !void {
-    try app.window.setCursor(if (app.hover != null) .pointer else .text);
+    try app.window.setCursor(if (app.hover != null or app.link != null) .pointer else .text);
     try app.window.flush();
 
     const first_tab = 2;
@@ -266,6 +269,8 @@ fn turn(app: *App) !void {
         try app.key(r.code, .repeat);
     };
     try app.closeEndedTabs();
+    if (!app.running) return;
+    try app.updateLink();
     try app.draw();
 }
 
@@ -288,6 +293,7 @@ fn draw(app: *App) !void {
     const view: Renderer.View = .{
         .focused = app.focused,
         .selection = if (t.selection) |s| s.range(t.terminal.screen()) else null,
+        .link = app.link,
         .tabs = app.tabs.items,
         .active = app.active,
         .hover = app.hover,
@@ -537,6 +543,23 @@ fn pointedAt(app: *App) Selection.Point {
     return .{ .row = app.tab().terminal.rowNumber(app.pointer.y), .x = app.pointer.x };
 }
 
+/// The link at the pointer, while control is held.
+fn pointedLink(app: *App) !?Link {
+    if (!app.modifiers.control or !app.focused or !app.pointer_in_window or app.pointer_on_bar) return null;
+    if (app.selecting or app.held != 3) return null;
+    return Link.find(app.gpa, &app.tab().terminal, app.pointedAt());
+}
+
+/// Not only the pointer can move, but also the text below it.
+fn updateLink(app: *App) !void {
+    const link = try app.pointedLink();
+    defer if (link) |l| l.deinit(app.gpa);
+    const range = if (link) |l| l.range else null;
+    if (std.meta.eql(range, app.link)) return;
+    app.link = range;
+    app.dirty = true;
+}
+
 fn reportMouse(app: *App, which: u8, action: @FieldType(input.Mouse, "action")) !void {
     try input.encodeMouse(app.gpa, &app.tab().to_program, .{
         .button = which,
@@ -568,6 +591,11 @@ fn button(app: *App, code: u32, pressed: bool) !void {
         } else if (which == 0) try app.changeTab(at.tab);
         return;
     }
+    // Links open even when the program wants the mouse.
+    if (pressed and which == 0) if (try app.pointedLink()) |link| {
+        defer link.deinit(app.gpa);
+        return Pty.openUrl(app.gpa, link.url, app.environ, app.environ_map);
+    };
     // Shift selects even when the program wants the mouse.
     if (app.held != 3 or app.tab().terminal.modes.mouse != .off and !app.modifiers.shift) {
         if (!pressed and app.held == 3) return;

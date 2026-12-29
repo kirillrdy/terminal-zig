@@ -128,15 +128,33 @@ pub fn spawnTerminal(p: Pty, argv: [:null]?[*:0]const u8, environ: std.process.E
     exe[len] = 0;
     argv[0] = exe[0..len :0];
     var buf: [64]u8 = undefined;
-    const cwd = p.directory(&buf);
+    startDetached(exe[0..len :0], argv, environ, p.directory(&buf));
+}
+
+/// Opens an address with the program which the desktop has for it.
+pub fn openUrl(gpa: Allocator, url: [:0]const u8, environ: std.process.Environ, environ_map: *const std.process.Environ.Map) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const path = (try find(arena.allocator(), "xdg-open", environ_map)) orelse {
+        std.log.warn("cannot open links without xdg-open", .{});
+        return;
+    };
+    const argv = [_:null]?[*:0]const u8{ path, url };
+    startDetached(path, &argv, environ, null);
+}
+
+fn startDetached(path: [:0]const u8, argv: [:null]const ?[*:0]const u8, environ: std.process.Environ, cwd: ?[:0]const u8) void {
     const pid = linux.fork();
     if (linux.errno(pid) != .SUCCESS) return;
     if (pid == 0) {
         // Its parent ends at once, so that nobody has to wait for it.
         if (linux.fork() == 0) {
             _ = linux.setsid();
-            _ = linux.chdir(cwd);
-            _ = linux.execve(exe[0..len :0], argv, environ.block.slice.ptr);
+            if (cwd) |dir| _ = linux.chdir(dir);
+            // We ignore this one, which others would inherit.
+            const default: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+            _ = linux.sigaction(.PIPE, &default, null);
+            _ = linux.execve(path, argv, environ.block.slice.ptr);
         }
         linux.exit_group(0);
     }

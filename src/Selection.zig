@@ -19,7 +19,7 @@ pub const Point = struct {
     row: usize,
     x: usize,
 
-    fn before(a: Point, b: Point) bool {
+    pub fn before(a: Point, b: Point) bool {
         return a.row < b.row or a.row == b.row and a.x < b.x;
     }
 };

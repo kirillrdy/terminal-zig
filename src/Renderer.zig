@@ -31,6 +31,8 @@ shown: std.ArrayList(u64) = .empty,
 pub const View = struct {
     focused: bool,
     selection: ?Selection.Range,
+    /// The link at the pointer, to underline.
+    link: ?Selection.Range,
     tabs: []const *Tab,
     active: usize,
     hover: ?Bar.Target,
@@ -47,6 +49,8 @@ const RowState = extern struct {
     cursor_shape: u32 = 0,
     selection_start: u32 = 0,
     selection_end: u32 = 0,
+    link_start: u32 = 0,
+    link_end: u32 = 0,
 };
 
 pub fn deinit(r: *Renderer) void {
@@ -104,7 +108,13 @@ pub fn draw(r: *Renderer, t: *Terminal, b: *Buffer, view: View) !?[2]usize {
         const row = t.visibleRow(y);
         const cursor = cursorIn(t, y, view.focused);
         const selected: [2]usize = if (view.selection) |s| s.columns(t.rowNumber(y), screen.cols) else .{ 0, 0 };
-        var state: RowState = .{ .selection_start = @intCast(selected[0]), .selection_end = @intCast(selected[1]) };
+        const linked: [2]usize = if (view.link) |l| l.columns(t.rowNumber(y), screen.cols) else .{ 0, 0 };
+        var state: RowState = .{
+            .selection_start = @intCast(selected[0]),
+            .selection_end = @intCast(selected[1]),
+            .link_start = @intCast(linked[0]),
+            .link_end = @intCast(linked[1]),
+        };
         if (cursor) |c| {
             state.cursor_x = @intCast(c.x);
             state.cursor_shape = @backingInt(c.shape);
@@ -117,7 +127,7 @@ pub fn draw(r: *Renderer, t: *Terminal, b: *Buffer, view: View) !?[2]usize {
 
         const start = r.bar_height + r.padding + y * metrics.height;
         if (b.rows.items[y + 2] != hash) {
-            try r.drawRow(t, b, row.cells, t.rowNumber(y), start, cursor, selected);
+            try r.drawRow(t, b, row.cells, t.rowNumber(y), start, cursor, selected, linked);
             b.rows.items[y + 2] = hash;
         }
         if (r.shown.items[y + 2] != hash) {
@@ -357,7 +367,7 @@ fn drawTile(r: *Renderer, t: *Terminal, canvas: Canvas, tile: Graphics.Tile, cel
     canvas.drawPicture(picture, left, top, cell_left, cell_left + metrics.width);
 }
 
-fn drawRow(r: *Renderer, t: *Terminal, b: *Buffer, cells: []const Cell, number: usize, top: usize, cursor: ?Cursor, selected: [2]usize) !void {
+fn drawRow(r: *Renderer, t: *Terminal, b: *Buffer, cells: []const Cell, number: usize, top: usize, cursor: ?Cursor, selected: [2]usize, linked: [2]usize) !void {
     const metrics = r.library.metrics;
     const canvas: Canvas = .{ .pixels = b.pixels(), .width = b.width, .top = top, .bottom = @min(top + metrics.height, b.height) };
     if (canvas.top >= canvas.bottom) return;
@@ -396,9 +406,12 @@ fn drawRow(r: *Renderer, t: *Terminal, b: *Buffer, cells: []const Cell, number: 
             }, t.cluster(cell.cluster));
             canvas.drawGlyph(glyph, left, top, colors.fg);
         }
-        if (style.underline != .none) {
+        const in_link = x >= linked[0] and x < linked[1];
+        // Links which are underlined anyway have to look different too.
+        const underline: Screen.Underline = if (!in_link) style.underline else if (style.underline == .single) .double else .single;
+        if (underline != .none) {
             const color = resolve(t, style.underline_color, colors.fg);
-            canvas.underline(style.underline, left, right, top + metrics.underline, metrics.line, color);
+            canvas.underline(underline, left, right, top + metrics.underline, metrics.line, color);
         }
         if (style.strike) canvas.fill(left, top + metrics.strike, right, top + metrics.strike + metrics.line, colors.fg);
         if (style.overline) canvas.fill(left, top, right, top + metrics.line, colors.fg);

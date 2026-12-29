@@ -18,6 +18,7 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 - Clipboard and primary selection, also for programs through OSC 52 (they can write, but not read)
 - Mouse reporting, bracketed paste, focus events, synchronized output, kitty's keyboard protocol
 - Keyboard layouts from the compositor, with shortcuts that also work in layouts without Latin letters
+- Links, which open with `xdg-open`
 - Tabs, with a bar that only shows when there are several
 - Fractional scaling
 
@@ -28,6 +29,7 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 | Ctrl+Shift+C, Ctrl+Shift+V | copy, paste |
 | Shift+Insert, middle click | paste the primary selection |
 | Double and triple click | select a word, a line |
+| Ctrl+click on a link | open it, also while a program uses the mouse |
 | Shift+drag | select while a program uses the mouse |
 | Shift+PageUp, PageDown, Home, End | scroll back |
 | Ctrl+plus, minus, 0 | font size |
@@ -51,6 +53,7 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 | `Pty.zig` | runs the shell |
 | `Parser.zig` | splits output into text and escape sequences |
 | `Terminal.zig`, `Screen.zig` | what the sequences do; cells, scrollback, wrapping |
+| `Link.zig` | finds addresses in the text |
 | `Graphics.zig` | pictures, and where they are on the screen |
 | `Renderer.zig` | draws the rows that changed |
 | `Keymap.zig`, `input.zig` | XKB keymaps; what keys and the mouse send |
@@ -64,7 +67,7 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 
 ## Not there yet
 
-- Splits, search, clickable links, sixel images
+- Splits, search, links without a visible address (OSC 8), sixel images
 - Dead keys, compose and input methods
 - Ligatures, flags and other emoji made of several characters, right-to-left text, `gvar` variable fonts
 - Window decorations of its own: the compositor has to draw them, which GNOME does not
