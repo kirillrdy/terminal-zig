@@ -345,7 +345,7 @@ const Reader = struct {
                     const modifiers = try p.modifierSet("]");
                     try p.skipTo("=");
                     const level = try p.need();
-                    try maps.append(p.arena, .{ .modifiers = modifiers, .level = levelNumber(level.text) });
+                    try maps.append(p.arena, .{ .modifiers = modifiers, .level = indexNumber(level.text, "level") });
                     try p.skipTo(";");
                 } else try p.skipTo(";");
             }
@@ -355,8 +355,8 @@ const Reader = struct {
         }
     }
 
-    fn levelNumber(text: []const u8) usize {
-        const digits = if (std.ascii.startsWithIgnoreCase(text, "level")) text[5..] else text;
+    fn indexNumber(text: []const u8, prefix: []const u8) usize {
+        const digits = if (std.ascii.startsWithIgnoreCase(text, prefix)) text[prefix.len..] else text;
         return (std.fmt.parseInt(usize, digits, 10) catch 1) -| 1;
     }
 
@@ -404,14 +404,11 @@ const Reader = struct {
             }
             if (t.kind != .word) continue;
             var group: ?usize = null;
-            var sign = try p.need();
-            if (sign.is("[")) {
-                const number = (try p.need()).text;
-                const digits = if (std.ascii.startsWithIgnoreCase(number, "group")) number[5..] else number;
-                group = (std.fmt.parseInt(usize, digits, 10) catch 1) -| 1;
+            if ((try p.need()).is("[")) {
+                group = indexNumber((try p.need()).text, "group");
                 if (group.? >= max_groups) return error.InvalidKeymap;
                 try p.skipTo("]");
-                sign = try p.need();
+                _ = try p.need();
             }
             const value = try p.need();
             if (std.ascii.eqlIgnoreCase(t.text, "type")) {

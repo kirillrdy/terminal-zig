@@ -191,24 +191,20 @@ fn map(path: [:0]const u8) ?[]align(std.heap.page_size_min) const u8 {
 
 fn familyName(arena: Allocator, name: Face.Table) Allocator.Error!?[]const u8 {
     const strings = name.from(name.u16At(4));
-    for (0..name.u16At(2)) |i| {
-        const record = name.from(6 + i * 12);
-        if (record.u16At(0) != 3 or record.u16At(4) != 0x409 or record.u16At(6) != 1) continue;
-        const text = strings.slice(record.u16At(10), record.u16At(8));
-        const out = try arena.alloc(u8, text.bytes.len / 2);
-        for (out, 0..) |*c, j| {
-            const unit = text.u16At(j * 2);
-            c.* = if (unit < 0x80) std.ascii.toLower(@intCast(unit)) else '?';
-        }
-        return out;
-    }
     // Fonts of macOS may only have names in its old encoding.
-    for (0..name.u16At(2)) |i| {
-        const record = name.from(6 + i * 12);
-        if (record.u16At(0) != 1 or record.u16At(4) != 0 or record.u16At(6) != 1) continue;
-        const out = try arena.dupe(u8, strings.slice(record.u16At(10), record.u16At(8)).bytes);
-        for (out) |*c| c.* = if (c.* < 0x80) std.ascii.toLower(c.*) else '?';
-        return out;
+    for ([_][3]u16{ .{ 3, 0x409, 2 }, .{ 1, 0, 1 } }) |want| {
+        for (0..name.u16At(2)) |i| {
+            const record = name.from(6 + i * 12);
+            if (record.u16At(0) != want[0] or record.u16At(4) != want[1] or record.u16At(6) != 1) continue;
+            const text = strings.slice(record.u16At(10), record.u16At(8));
+            const step: usize = want[2];
+            const out = try arena.alloc(u8, text.bytes.len / step);
+            for (out, 0..) |*c, j| {
+                const unit = if (step == 2) text.u16At(j * 2) else text.u8At(j);
+                c.* = if (unit < 0x80) std.ascii.toLower(@intCast(unit)) else '?';
+            }
+            return out;
+        }
     }
     return null;
 }
@@ -359,8 +355,8 @@ fn addOutline(lib: *Library, out: *Rasterizer, i: usize, c: Character, cp: u21) 
     }
 }
 
-fn drawPicture(lib: *Library, tmp: Allocator, b: Face.Bitmap, wide: bool) !Glyph {
-    const image = png.decode(tmp, b.png) catch |err| switch (err) {
+fn drawPicture(lib: *Library, tmp: Allocator, data: []const u8, wide: bool) !Glyph {
+    const image = png.decode(tmp, data) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.UnsupportedPng => return .{},
     };

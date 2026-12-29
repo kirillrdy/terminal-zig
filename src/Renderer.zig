@@ -210,11 +210,11 @@ fn layOutTitles(r: *Renderer, bar: Bar, view: View) !void {
     try r.titles.resize(r.gpa, cols * view.tabs.len);
     @memset(r.titles.items, .{});
     if (cols == 0) return;
-    for (view.tabs, 0..) |tab, i| layOutTitle(r.titles.items[i * cols ..][0..cols], tab.terminal.title.items, .{});
+    for (view.tabs, 0..) |tab, i| layOutTitle(r.titles.items[i * cols ..][0..cols], tab.terminal.title.items);
 }
 
 /// In the middle, or cut off with an ellipsis.
-fn layOutTitle(cells: []Cell, title: []const u8, style: Screen.Style) void {
+fn layOutTitle(cells: []Cell, title: []const u8) void {
     const view = std.unicode.Utf8View.init(title) catch return;
     var total: usize = 0;
     var it = view.iterator();
@@ -226,11 +226,11 @@ fn layOutTitle(cells: []Cell, title: []const u8, style: Screen.Style) void {
         const width = widthInTitle(cp);
         if (width == 0) continue;
         if (x + width > room) break;
-        cells[x] = .{ .cp = cp, .width = if (width == 2) .wide else .narrow, .style = style };
-        if (width == 2) cells[x + 1] = .{ .width = .tail, .style = style };
+        cells[x] = .{ .cp = cp, .width = if (width == 2) .wide else .narrow };
+        if (width == 2) cells[x + 1] = .{ .width = .tail };
         x += width;
     }
-    if (total > cells.len) cells[x] = .{ .cp = '…', .style = style };
+    if (total > cells.len) cells[x] = .{ .cp = '…' };
 }
 
 fn widthInTitle(cp: u21) usize {
@@ -398,13 +398,14 @@ fn drawRow(r: *Renderer, t: *Terminal, b: *Buffer, cells: []const Cell, number: 
         const left = r.padding + x * metrics.width;
         const right = left + metrics.width * @as(usize, if (cell.width == .wide) 2 else 1);
         if (cell.cp > ' ' and !style.hidden) {
+            const marks = t.cluster(cell.cluster);
             const glyph = try r.library.glyph(.{
                 .cp = cell.cp,
-                .cluster = if (cell.cluster == 0) 0 else @truncate(std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(t.cluster(cell.cluster)))),
+                .cluster = if (cell.cluster == 0) 0 else @truncate(std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(marks))),
                 .bold = style.bold,
                 .italic = style.italic,
                 .wide = cell.width == .wide,
-            }, t.cluster(cell.cluster));
+            }, marks);
             canvas.drawGlyph(glyph, left, top, colors.fg);
         }
         const in_link = x >= linked[0] and x < linked[1];
@@ -489,8 +490,9 @@ const Canvas = struct {
     }
 
     fn blend(c: Canvas, x: usize, y: usize, color: u24, covered: f32) void {
+        if (covered <= 0) return;
         const pixel = &c.pixels[y * c.stride + x];
-        pixel.* = mix(@truncate(pixel.*), color, @intFromFloat(@round(std.math.clamp(covered, 0, 1) * 255)));
+        pixel.* = mix(@truncate(pixel.*), color, @intFromFloat(@round(@min(covered, 1) * 255)));
     }
 
     fn drawGlyph(c: Canvas, glyph: *const Library.Glyph, cell_left: usize, cell_top: usize, color: u24) void {
@@ -554,10 +556,7 @@ const Canvas = struct {
                     const reach = half * @sqrt(1 + slope * slope);
                     for (base..@min(base + height + line, c.bottom)) |y| {
                         const above: f32 = @floatFromInt(y - base);
-                        const covered = @min(above + 1, middle + reach) - @max(above, middle - reach);
-                        if (covered <= 0) continue;
-                        const pixel = &c.pixels[y * c.stride + x];
-                        pixel.* = mix(@truncate(pixel.*), color, @intFromFloat(@round(covered * 255)));
+                        c.blend(x, y, color, @min(above + 1, middle + reach) - @max(above, middle - reach));
                     }
                 }
             },
@@ -599,7 +598,7 @@ test layOutTitle {
         .{ "a漢字b", &.{ 'a', '漢', 0, '…', 0 } },
     }) |case| {
         var cells: [5]Cell = @splat(.{});
-        layOutTitle(&cells, case[0], .{});
+        layOutTitle(&cells, case[0]);
         for (cells, case[1]) |cell, cp| try std.testing.expectEqual(cp, cell.cp);
     }
 }

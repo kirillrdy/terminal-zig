@@ -732,33 +732,33 @@ fn viewClass() !Id {
         .{ "acceptsFirstResponder", &yes, "B@:" },
         .{ "performKeyEquivalent:", &keyEquivalent, "B@:@" },
         .{ "windowShouldClose:", &shouldClose, "B@:@" },
-        .{ "mouseMoved:", method(Window.pointerMoved), "v@:@" },
-        .{ "mouseDragged:", method(Window.pointerMoved), "v@:@" },
-        .{ "rightMouseDragged:", method(Window.pointerMoved), "v@:@" },
-        .{ "otherMouseDragged:", method(Window.pointerMoved), "v@:@" },
-        .{ "mouseEntered:", method(methods.pointerEntered), "v@:@" },
-        .{ "mouseExited:", method(methods.pointerLeft), "v@:@" },
-        .{ "cursorUpdate:", method(methods.cursorUpdate), "v@:@" },
-        .{ "mouseDown:", method(methods.buttonPressed), "v@:@" },
-        .{ "rightMouseDown:", method(methods.buttonPressed), "v@:@" },
-        .{ "otherMouseDown:", method(methods.buttonPressed), "v@:@" },
-        .{ "mouseUp:", method(methods.buttonReleased), "v@:@" },
-        .{ "rightMouseUp:", method(methods.buttonReleased), "v@:@" },
-        .{ "otherMouseUp:", method(methods.buttonReleased), "v@:@" },
-        .{ "scrollWheel:", method(methods.scrolled), "v@:@" },
-        .{ "keyDown:", method(methods.keyPressed), "v@:@" },
-        .{ "keyUp:", method(methods.keyReleased), "v@:@" },
-        .{ "flagsChanged:", method(methods.flagsChanged), "v@:@" },
-        .{ "layoutChanged:", method(methods.layoutChanged), "v@:@" },
-        .{ "frameShown:", method(methods.frameShown), "v@:@" },
-        .{ "trackingTick:", method(methods.trackingTick), "v@:@" },
-        .{ "windowDidResize:", method(methods.measure), "v@:@" },
-        .{ "windowDidChangeBackingProperties:", method(methods.measure), "v@:@" },
-        .{ "windowDidBecomeKey:", method(methods.keyboardEntered), "v@:@" },
-        .{ "windowDidResignKey:", method(methods.keyboardLeft), "v@:@" },
-    }) |m| {
-        if (!class_addMethod(c, sel_registerName(m[0]), m[1], m[2])) return error.OutOfMemory;
-    }
+    }) |m| if (!class_addMethod(c, sel_registerName(m[0]), m[1], m[2])) return error.OutOfMemory;
+    inline for (.{
+        .{ "mouseMoved:", Window.pointerMoved },
+        .{ "mouseDragged:", Window.pointerMoved },
+        .{ "rightMouseDragged:", Window.pointerMoved },
+        .{ "otherMouseDragged:", Window.pointerMoved },
+        .{ "mouseEntered:", methods.pointerEntered },
+        .{ "mouseExited:", methods.pointerLeft },
+        .{ "cursorUpdate:", Window.showCursor },
+        .{ "mouseDown:", methods.buttonPressed },
+        .{ "rightMouseDown:", methods.buttonPressed },
+        .{ "otherMouseDown:", methods.buttonPressed },
+        .{ "mouseUp:", methods.buttonReleased },
+        .{ "rightMouseUp:", methods.buttonReleased },
+        .{ "otherMouseUp:", methods.buttonReleased },
+        .{ "scrollWheel:", methods.scrolled },
+        .{ "keyDown:", methods.keyPressed },
+        .{ "keyUp:", methods.keyReleased },
+        .{ "flagsChanged:", methods.flagsChanged },
+        .{ "layoutChanged:", methods.layoutChanged },
+        .{ "frameShown:", methods.frameShown },
+        .{ "trackingTick:", Window.drawNow },
+        .{ "windowDidResize:", Window.measure },
+        .{ "windowDidChangeBackingProperties:", Window.measure },
+        .{ "windowDidBecomeKey:", methods.keyboardEntered },
+        .{ "windowDidResignKey:", methods.keyboardLeft },
+    }) |m| if (!class_addMethod(c, sel_registerName(m[0]), method(m[1]), "v@:@")) return error.OutOfMemory;
     objc_registerClassPair(c);
     return c;
 }
@@ -782,10 +782,11 @@ fn shouldClose(_: Id, _: Sel, _: Id) callconv(.c) bool {
 }
 
 /// Lets Objective-C call a function with the window.
-fn method(comptime function: fn (*Window, Id) void) *const anyopaque {
+fn method(comptime function: anytype) *const anyopaque {
     return &struct {
         fn call(_: Id, _: Sel, argument: Id) callconv(.c) void {
-            if (the_window) |w| function(w, argument);
+            const w = the_window orelse return;
+            if (@TypeOf(function) == fn (*Window) void) function(w) else function(w, argument);
         }
     }.call;
 }
@@ -799,10 +800,6 @@ const methods = struct {
     fn pointerLeft(w: *Window, _: Id) void {
         w.pointer_inside = false;
         w.emit(.pointer_left);
-    }
-
-    fn cursorUpdate(w: *Window, _: Id) void {
-        w.showCursor();
     }
 
     fn buttonPressed(w: *Window, event: Id) void {
@@ -880,13 +877,5 @@ const methods = struct {
         w.is_frame_pending = false;
         w.emit(.frame);
         w.interrupt();
-    }
-
-    fn measure(w: *Window, _: Id) void {
-        w.measure();
-    }
-
-    fn trackingTick(w: *Window, _: Id) void {
-        w.drawNow();
     }
 };

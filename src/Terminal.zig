@@ -394,15 +394,15 @@ fn lineFeed(t: *Terminal) !void {
     const s = t.screen();
     s.cursor.pending_wrap = false;
     if (s.cursor.y == t.bottom) {
-        try t.scrollUp(1);
+        try t.scrollUp(t.top, 1, true);
     } else if (s.cursor.y + 1 < s.lines.len) s.cursor.y += 1;
 }
 
-fn scrollUp(t: *Terminal, n: usize) !void {
+fn scrollUp(t: *Terminal, top: usize, n: usize, save: bool) !void {
     const s = t.screen();
     const before = s.firstNumber();
-    try s.scrollUp(t.top, t.bottom, n, s.cursor.style);
-    t.scrollPictures(t.top, -@as(isize, @intCast(@min(n, t.bottom + 1 - t.top))), before);
+    try s.scrollUp(top, t.bottom, n, s.cursor.style, save);
+    t.scrollPictures(top, -@as(isize, @intCast(@min(n, t.bottom + 1 - top))), before);
     // Keep showing the same text to someone who has scrolled back.
     if (t.scrolled > 0) t.scrolled = @min(t.scrolled + s.firstNumber() - before, s.history.len());
 }
@@ -442,7 +442,7 @@ pub fn escape(t: *Terminal, intermediate: u8, final: u8) !void {
     switch (intermediate) {
         0 => switch (final) {
             '7' => s.saved = s.cursor,
-            '8' => t.restoreCursor(),
+            '8' => s.cursor = s.saved,
             'D' => try t.lineFeed(),
             'E' => {
                 s.cursor.x = 0;
@@ -454,7 +454,7 @@ pub fn escape(t: *Terminal, intermediate: u8, final: u8) !void {
                 if (s.cursor.y == t.top) t.scrollDown(t.top, 1) else s.cursor.y -|= 1;
             },
             'Z' => try t.deviceAttributes(),
-            'c' => try t.reset(),
+            'c' => t.reset(),
             else => {},
         },
         '(', ')' => s.cursor.charsets[intermediate - '('] = switch (final) {
@@ -473,13 +473,8 @@ pub fn escape(t: *Terminal, intermediate: u8, final: u8) !void {
     }
 }
 
-fn restoreCursor(t: *Terminal) void {
-    const s = t.screen();
-    s.cursor = s.saved;
-}
-
 /// Everything but the history.
-fn reset(t: *Terminal) !void {
+fn reset(t: *Terminal) void {
     t.on_alternate = false;
     for ([_]*Screen{ &t.primary, &t.alternate }) |s| {
         s.cursor = .{};
@@ -532,11 +527,7 @@ pub fn csi(t: *Terminal, p: *const Csi) !void {
         },
         'M' => if (c.y >= t.top and c.y <= t.bottom) {
             // These lines are gone, so they must not go into the history.
-            const area = s.lines[c.y .. t.bottom + 1];
-            const count = @min(n, area.len);
-            Screen.rotate(area, count);
-            for (area[area.len - count ..]) |*r| Screen.clearRow(r, c.style);
-            t.scrollPictures(c.y, -@as(isize, @intCast(count)), s.firstNumber());
+            try t.scrollUp(c.y, n, false);
             t.setColumn(0);
         },
         'P' => {
@@ -549,7 +540,7 @@ pub fn csi(t: *Terminal, p: *const Csi) !void {
             row.wrapped = false;
             c.pending_wrap = false;
         },
-        'S' => try t.scrollUp(n),
+        'S' => try t.scrollUp(t.top, n, true),
         'T' => t.scrollDown(t.top, n),
         'X' => {
             Screen.clearCells(&s.lines[c.y], c.x, @min(s.cols, c.x + n), c.style);
@@ -585,7 +576,7 @@ pub fn csi(t: *Terminal, p: *const Csi) !void {
             t.moveTo(0, 0);
         },
         's' => s.saved = s.cursor,
-        'u' => t.restoreCursor(),
+        'u' => s.cursor = s.saved,
         't' => switch (p.get(0, 0)) {
             14 => try t.respond("\x1b[4;{d};{d}t", .{ s.lines.len * t.cell[1], s.cols * t.cell[0] }),
             16 => try t.respond("\x1b[6;{d};{d}t", .{ t.cell[1], t.cell[0] }),
@@ -705,24 +696,24 @@ fn setMode(t: *Terminal, mode: u16, on: bool) void {
             t.screen().cursor.pending_wrap = false;
         },
         47, 1047 => t.setAlternate(on),
-        1048 => if (on) t.escapeSave() else t.restoreCursor(),
+        1048 => {
+            const s = t.screen();
+            if (on) s.saved = s.cursor else s.cursor = s.saved;
+        },
         1049 => {
             if (on == t.on_alternate) return;
-            if (on) t.escapeSave();
-            t.setAlternate(on);
             if (on) {
+                t.screen().saved = t.screen().cursor;
+                t.setAlternate(true);
                 for (t.alternate.lines) |*l| Screen.clearRow(l, t.alternate.cursor.style);
                 t.graphics.removeRows(true, 0, t.alternate.lines.len);
+            } else {
+                t.setAlternate(false);
+                t.screen().cursor = t.screen().saved;
             }
-            if (!on) t.restoreCursor();
         },
         else => {},
     }
-}
-
-fn escapeSave(t: *Terminal) void {
-    const s = t.screen();
-    s.saved = s.cursor;
 }
 
 fn setAlternate(t: *Terminal, on: bool) void {
@@ -1007,19 +998,18 @@ pub fn osc(t: *Terminal, data: []const u8) !void {
             var it = std.mem.splitScalar(u8, rest, ';');
             var which = code;
             while (it.next()) |spec| : (which += 1) {
-                const query = std.mem.eql(u8, spec, "?");
-                const color = parseColor(spec);
-                switch (which) {
-                    10 => if (color) |c| {
-                        t.colors.fg = c;
-                    } else if (query) try t.respondColor("10", .{}, t.colors.fg),
-                    11 => if (color) |c| {
-                        t.colors.bg = c;
-                    } else if (query) try t.respondColor("11", .{}, t.colors.bg),
-                    12 => if (color) |c| {
-                        t.colors.cursor = c;
-                    } else if (query) try t.respondColor("12", .{}, t.colors.cursor orelse t.colors.fg),
-                    else => return,
+                if (which > 12) return;
+                if (parseColor(spec)) |c| switch (which) {
+                    10 => t.colors.fg = c,
+                    11 => t.colors.bg = c,
+                    else => t.colors.cursor = c,
+                } else if (std.mem.eql(u8, spec, "?")) {
+                    const value = switch (which) {
+                        10 => t.colors.fg,
+                        11 => t.colors.bg,
+                        else => t.colors.cursor orelse t.colors.fg,
+                    };
+                    try t.respondColor("{d}", .{which}, value);
                 }
             }
         },

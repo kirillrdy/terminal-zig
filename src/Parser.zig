@@ -8,13 +8,15 @@ const Parser = @This();
 
 gpa: Allocator,
 state: State = .ground,
+string_kind: StringKind = .ignored,
 csi: Csi = .{},
 intermediate: u8 = 0,
 string: std.ArrayList(u8) = .empty,
 /// Of an unfinished UTF-8 sequence.
 utf8: struct { left: u8 = 0, cp: u21 = 0, least: u21 = 0 } = .{},
 
-const State = enum { ground, escape, csi, csi_ignore, osc, dcs, apc, ignored_string, osc_escape, dcs_escape, apc_escape, ignored_escape };
+const State = enum { ground, escape, csi, csi_ignore, string, string_escape };
+const StringKind = enum { osc, dcs, apc, ignored };
 
 const max_string = 16 << 20;
 
@@ -54,7 +56,7 @@ pub fn feed(p: *Parser, handler: anytype, bytes: []const u8) !void {
                 i += n;
                 continue;
             }
-        } else if (p.state == .apc) {
+        } else if (p.state == .string and p.string_kind == .apc) {
             // Pictures are long.
             const start = i;
             while (i < bytes.len and bytes[i] >= 0x20) i += 1;
@@ -81,16 +83,15 @@ fn printable(bytes: []const u8) usize {
 
 fn byte(p: *Parser, h: anytype, c: u8) !void {
     switch (p.state) {
-        .osc, .dcs, .apc, .ignored_string => return p.stringByte(h, c),
-        .osc_escape, .dcs_escape, .apc_escape, .ignored_escape => {
-            const ended = p.state;
+        .string => return p.stringByte(h, c),
+        .string_escape => {
             p.state = .escape;
             p.intermediate = 0;
-            switch (ended) {
-                .osc_escape => try h.osc(p.string.items),
-                .dcs_escape => if (c == '\\') try h.dcs(p.string.items),
-                .apc_escape => if (c == '\\') try h.apc(p.string.items),
-                else => {},
+            switch (p.string_kind) {
+                .osc => try h.osc(p.string.items),
+                .dcs => if (c == '\\') try h.dcs(p.string.items),
+                .apc => if (c == '\\') try h.apc(p.string.items),
+                .ignored => {},
             }
         },
         else => {},
@@ -126,11 +127,12 @@ fn byte(p: *Parser, h: anytype, c: u8) !void {
                         return;
                     },
                     ']', 'P', 'X', '^', '_' => {
-                        p.state = switch (c) {
+                        p.state = .string;
+                        p.string_kind = switch (c) {
                             ']' => .osc,
                             'P' => .dcs,
                             '_' => .apc,
-                            else => .ignored_string,
+                            else => .ignored,
                         };
                         p.string.clearRetainingCapacity();
                         return;
@@ -176,18 +178,13 @@ fn byte(p: *Parser, h: anytype, c: u8) !void {
 
 fn stringByte(p: *Parser, h: anytype, c: u8) !void {
     switch (c) {
-        0x1B => p.state = switch (p.state) {
-            .osc => .osc_escape,
-            .dcs => .dcs_escape,
-            .apc => .apc_escape,
-            else => .ignored_escape,
-        },
+        0x1B => p.state = .string_escape,
         0x18, 0x1A => p.state = .ground,
-        0x07 => if (p.state == .osc) {
+        0x07 => if (p.string_kind == .osc) {
             p.state = .ground;
             try h.osc(p.string.items);
         },
-        else => if (p.state != .ignored_string and p.string.items.len < max_string) {
+        else => if (p.string_kind != .ignored and p.string.items.len < max_string) {
             try p.string.append(p.gpa, c);
         },
     }

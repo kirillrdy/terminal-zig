@@ -47,7 +47,7 @@ pub const Table = struct {
     pub fn f2dot14At(t: Table, at: usize) f32 {
         return @as(f32, @floatFromInt(t.i16At(at))) / 16384;
     }
-    fn fixedAt(t: Table, at: usize) f32 {
+    pub fn fixedAt(t: Table, at: usize) f32 {
         return @as(f32, @floatFromInt(@as(i32, @bitCast(t.u32At(at))))) / 65536;
     }
     fn unitsAt(t: Table, at: usize) f32 {
@@ -214,9 +214,8 @@ pub fn advance(f: *const Face, glyph: u16) f32 {
     return @floatFromInt(f.hmtx.u16At(@as(usize, @min(glyph, f.h_metric_count - 1)) * 4));
 }
 
-pub const Bitmap = struct { png: []const u8, advance: f32 };
-
-pub fn bitmap(f: *const Face, glyph: u16) ?Bitmap {
+/// PNG bytes of a coloured bitmap glyph, if the font has one.
+pub fn bitmap(f: *const Face, glyph: u16) ?[]const u8 {
     if (f.sbix.bytes.len > 0) return f.appleBitmap(glyph);
     if (f.cblc.u32At(4) == 0) return null;
     const strike = f.cblc.from(8);
@@ -239,13 +238,13 @@ pub fn bitmap(f: *const Face, glyph: u16) ?Bitmap {
             18 => 8,
             else => return null,
         };
-        return .{ .png = entry.slice(header + 4, entry.u32At(header)).bytes, .advance = @floatFromInt(entry.u8At(4)) };
+        return entry.slice(header + 4, entry.u32At(header)).bytes;
     }
     return null;
 }
 
 /// From the largest size there is.
-fn appleBitmap(f: *const Face, glyph: u16) ?Bitmap {
+fn appleBitmap(f: *const Face, glyph: u16) ?[]const u8 {
     var strike: Table = .{};
     for (0..@min(f.sbix.u32At(4), 0xFF)) |i| {
         const other = f.sbix.from(f.sbix.u32At(8 + i * 4));
@@ -260,7 +259,7 @@ fn appleBitmap(f: *const Face, glyph: u16) ?Bitmap {
         if (end <= start or end - start <= 8) return null;
         const entry = strike.slice(start, end - start);
         switch (entry.u32At(4)) {
-            0x706E6720 => return .{ .png = entry.from(8).bytes, .advance = @floatFromInt(strike.u16At(0)) }, // png
+            0x706E6720 => return entry.from(8).bytes, // png
             0x64757065 => index = entry.u16At(8), // dupe
             else => return null,
         }

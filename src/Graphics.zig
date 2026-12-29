@@ -439,17 +439,16 @@ pub fn place(g: *Graphics, c: Command, id: u32, cell: [2]usize, spot: Spot) Erro
     p.size = size;
     p.rows = covered[1];
 
-    if (c.placement != 0) for (g.placements.items, 0..) |old, i| if (old.image == id and old.id == c.placement) {
-        g.removePlacement(i);
-        break;
-    };
-    // Programs may repeat this without an id for as long as they run.
-    if (c.placement == 0) for (g.placements.items, 0..) |old, i| if (old.image == id and old.id == 0 and old.virtual == p.virtual and
-        (p.virtual or old.alternate == p.alternate and old.row == p.row and old.col == p.col and old.z == p.z and std.meta.eql(old.size, p.size)))
-    {
-        g.removePlacement(i);
-        break;
-    };
+    for (g.placements.items, 0..) |old, i| {
+        if (old.image != id or old.id != c.placement) continue;
+        // Programs may repeat unnamed placements for as long as they run.
+        const same = c.placement != 0 or old.virtual == p.virtual and
+            (p.virtual or old.alternate == p.alternate and old.row == p.row and old.col == p.col and old.z == p.z and std.meta.eql(old.size, p.size));
+        if (same) {
+            g.removePlacement(i);
+            break;
+        }
+    }
     var at = g.placements.items.len;
     while (at > 0 and g.placements.items[at - 1].z > p.z) at -= 1;
     g.changes += 1;

@@ -208,16 +208,16 @@ fn closeEndedTabs(app: *App) !void {
             app.running = false;
             return;
         }
-        if (i < app.active) {
-            app.active -= 1;
-            try app.resize();
-        } else if (i == app.active) {
+        if (i == app.active) {
             app.active = @min(i, app.tabs.items.len - 1);
             app.selecting = false;
             app.held = 3;
             app.repeat = null;
             try app.enterTab();
-        } else try app.resize();
+        } else {
+            if (i < app.active) app.active -= 1;
+            try app.resize();
+        }
     }
 }
 
@@ -439,113 +439,26 @@ fn returnToPrompt(app: *App, t: *Tab) void {
 
 /// Returns whether the key was for the terminal itself.
 fn shortcut(app: *App, symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifiers) !bool {
-    if (platform.is_macos and m.super and !symbol.isModifier()) return app.commandShortcut(symbol, latin, m);
-    if (try app.tabShortcut(symbol, latin, m)) return true;
-    if (m.alt or m.super) return false;
-    if (m.control) switch (latin orelse symbol.character() orelse 0) {
-        '=', '+' => try app.zoom(app.font_size + 1),
-        // With shift, this is control and an underscore.
-        '-' => if (!m.shift) try app.zoom(app.font_size - 1) else return false,
-        '0' => if (!m.shift) try app.zoom(config.font_size) else return false,
-        'c' => if (m.shift) try app.copySelection(.clipboard) else return false,
-        'v' => if (m.shift) try app.paste(.clipboard) else return false,
-        'n' => if (m.shift) app.tab().pty.spawnTerminal(app.own_argv, app.environ) else return false,
-        else => return false,
-    } else if (m.shift) {
-        const page: isize = @intCast(app.tab().terminal.primary.lines.len);
-        switch (symbol) {
-            .page_up => app.tab().terminal.scrollView(page - 1),
-            .page_down => app.tab().terminal.scrollView(1 - page),
-            .home => app.tab().terminal.scrollView(std.math.maxInt(isize)),
-            .end => app.tab().terminal.scrollView(-std.math.maxInt(isize)),
-            .insert => try app.paste(.primary),
-            else => return false,
+    const count = app.tabs.items.len;
+    const cmd = platform.is_macos and m.super and !symbol.isModifier();
+    if (cmd and !m.control and !m.alt or m.control and !m.alt and !m.super) {
+        if (try app.commonShortcut(latin orelse symbol.character() orelse 0, cmd, m.shift)) return true;
+        if (!cmd and count > 1) {
+            const back = switch (symbol) {
+                .tab => m.shift,
+                .page_up => true,
+                .page_down => false,
+                else => return false,
+            };
+            try app.stepTab(back);
+            return true;
         }
-        app.dirty = true;
-    } else return false;
-    return true;
-}
-
-/// What the command key does on macOS. The menu has the rest.
-fn commandShortcut(app: *App, symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifiers) !bool {
-    const count = app.tabs.items.len;
-    if (!m.control and !m.alt) switch (latin orelse symbol.character() orelse 0) {
-        '=', '+' => {
-            try app.zoom(app.font_size + 1);
-            return true;
-        },
-        '[', ']' => |c| if (m.shift) {
-            try app.changeTab((app.active + if (c == '[') count - 1 else 1) % count);
-            return true;
-        },
-        else => |c| if (!m.shift) switch (c) {
-            '-' => {
-                try app.zoom(app.font_size - 1);
-                return true;
-            },
-            '0' => {
-                try app.zoom(config.font_size);
-                return true;
-            },
-            '1'...'9' => {
-                const to = if (c == '9') count - 1 else c - '1';
-                if (to < count) try app.changeTab(to);
-                return true;
-            },
-            'c' => {
-                try app.copySelection(.clipboard);
-                return true;
-            },
-            'v' => {
-                try app.paste(.clipboard);
-                return true;
-            },
-            't' => {
-                try app.openTab(&.{app.shell});
-                return true;
-            },
-            'w' => {
-                app.tab().ended = true;
-                return true;
-            },
-            'n' => {
-                app.tab().pty.spawnTerminal(app.own_argv, app.environ);
-                return true;
-            },
-            else => {},
-        },
-    };
-    // Only programs which ask for them can tell these keys from plain ones.
-    return @as(u5, @bitCast(app.tab().terminal.keyboardFlags())) == 0;
-}
-
-/// Keys which change tabs are left to the program while there is only one.
-fn tabShortcut(app: *App, symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifiers) !bool {
-    if (m.super) return false;
-    const count = app.tabs.items.len;
-    if (m.control and !m.alt) {
-        if (m.shift) switch (latin orelse 0) {
-            't' => {
-                try app.openTab(&.{app.shell});
-                return true;
-            },
-            'w' => {
-                app.tab().ended = true;
-                return true;
-            },
-            else => {},
-        };
-        if (count == 1) return false;
-        const back = switch (symbol) {
-            .tab => m.shift,
-            .page_up => true,
-            .page_down => false,
-            else => return false,
-        };
-        try app.changeTab((app.active + if (back) count - 1 else 1) % count);
-        return true;
     }
-    if (m.alt and !m.control and !m.shift and count > 1) {
+    // Only programs which ask for them can tell command keys from plain ones.
+    if (cmd) return @as(u5, @bitCast(app.tab().terminal.keyboardFlags())) == 0;
+    if (m.super or m.control) return false;
+    if (m.alt) {
+        if (m.shift or count <= 1) return false;
         const digit = latin orelse return false;
         if (digit < '1' or digit > '9') return false;
         const to = if (digit == '9') count - 1 else digit - '1';
@@ -553,7 +466,49 @@ fn tabShortcut(app: *App, symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifier
         try app.changeTab(to);
         return true;
     }
-    return false;
+    if (!m.shift) return false;
+    const page: isize = @intCast(app.tab().terminal.primary.lines.len);
+    switch (symbol) {
+        .page_up => app.tab().terminal.scrollView(page - 1),
+        .page_down => app.tab().terminal.scrollView(1 - page),
+        .home => app.tab().terminal.scrollView(std.math.maxInt(isize)),
+        .end => app.tab().terminal.scrollView(-std.math.maxInt(isize)),
+        .insert => try app.paste(.primary),
+        else => return false,
+    }
+    app.dirty = true;
+    return true;
+}
+
+/// Shortcuts shared between control and, on macOS, command.
+fn commonShortcut(app: *App, char: u21, cmd: bool, shift: bool) !bool {
+    const count = app.tabs.items.len;
+    const letters = if (cmd) !shift else shift;
+    switch (char) {
+        '=', '+' => try app.zoom(app.font_size + 1),
+        // With shift, control and minus is an underscore.
+        '-' => if (!shift) try app.zoom(app.font_size - 1) else return false,
+        '0' => if (!shift) try app.zoom(config.font_size) else return false,
+        'c' => if (letters) try app.copySelection(.clipboard) else return false,
+        'v' => if (letters) try app.paste(.clipboard) else return false,
+        'n' => if (letters) app.tab().pty.spawnTerminal(app.own_argv, app.environ) else return false,
+        't' => if (letters) try app.openTab(&.{app.shell}) else return false,
+        'w' => if (letters) {
+            app.tab().ended = true;
+        } else return false,
+        '[', ']' => if (cmd and shift) try app.stepTab(char == '[') else return false,
+        '1'...'9' => if (cmd and !shift) {
+            const to = if (char == '9') count - 1 else char - '1';
+            if (to < count) try app.changeTab(to);
+        } else return false,
+        else => return false,
+    }
+    return true;
+}
+
+fn stepTab(app: *App, back: bool) !void {
+    const count = app.tabs.items.len;
+    try app.changeTab((app.active + if (back) count - 1 else 1) % count);
 }
 
 fn zoom(app: *App, size: f32) !void {

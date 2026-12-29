@@ -113,6 +113,11 @@ pub const History = struct {
         h.rows.clearRetainingCapacity();
         h.start = 0;
     }
+
+    fn deinit(h: *History, gpa: Allocator) void {
+        h.clear(gpa);
+        h.rows.deinit(gpa);
+    }
 };
 
 pub fn init(gpa: Allocator, cols: usize, rows: usize, history_limit: usize) !Screen {
@@ -121,8 +126,7 @@ pub fn init(gpa: Allocator, cols: usize, rows: usize, history_limit: usize) !Scr
 
 pub fn deinit(s: *Screen) void {
     freeLines(s.gpa, s.lines);
-    s.history.clear(s.gpa);
-    s.history.rows.deinit(s.gpa);
+    s.history.deinit(s.gpa);
 }
 
 fn allocLines(gpa: Allocator, cols: usize, rows: usize) ![]Row {
@@ -155,12 +159,12 @@ pub fn firstNumber(s: *const Screen) usize {
     return s.history.dropped + s.history.len();
 }
 
-/// Moves lines `top` to `bottom`, inclusive, up. Those that leave the top of
-/// the screen are remembered.
-pub fn scrollUp(s: *Screen, top: usize, bottom: usize, count: usize, style: Style) !void {
+/// Moves lines `top` to `bottom`, inclusive, up. When `save` is set, those
+/// that leave the top of the screen are remembered.
+pub fn scrollUp(s: *Screen, top: usize, bottom: usize, count: usize, style: Style, save: bool) !void {
     const area = s.lines[top .. bottom + 1];
     const n = @min(count, area.len);
-    if (top == 0) for (area[0..n]) |r| try s.history.push(s.gpa, r);
+    if (save and top == 0) for (area[0..n]) |r| try s.history.push(s.gpa, r);
     rotate(area, n);
     for (area[area.len - n ..]) |*r| clearRow(r, style);
 }
@@ -173,7 +177,7 @@ pub fn scrollDown(s: *Screen, top: usize, bottom: usize, count: usize, style: St
 }
 
 /// Rotates rows. The usual way to do it would touch each of them twice.
-pub fn rotate(rows: []Row, count: usize) void {
+fn rotate(rows: []Row, count: usize) void {
     if (count == 0 or count == rows.len) return;
     if (count == 1) {
         const first = rows[0];
@@ -243,7 +247,6 @@ pub fn resize(s: *Screen, cols: usize, rows: usize, marks: []const *usize) !void
         last = @max(last, y);
     };
     const was_full = last + 1 == s.lines.len;
-    var top: usize = 0;
     var cursor: ?[2]usize = null;
     // Where each row starts now.
     const starts = try wrapper.arena.alloc(usize, s.history.len() + last + 1);
@@ -251,12 +254,11 @@ pub fn resize(s: *Screen, cols: usize, rows: usize, marks: []const *usize) !void
         starts[i] = wrapper.rows.items.len;
         _ = try wrapper.add(s.history.at(i).*, null);
     }
+    var top = wrapper.rows.items.len;
     for (s.lines[0 .. last + 1], 0..) |l, y| {
-        if (y == 0) top = wrapper.rows.items.len;
         starts[s.history.len() + y] = wrapper.rows.items.len;
-        if (y == s.cursor.y) {
-            cursor = try wrapper.add(l, s.cursor.x + @intFromBool(s.cursor.pending_wrap));
-        } else _ = try wrapper.add(l, null);
+        const column: ?usize = if (y == s.cursor.y) s.cursor.x + @intFromBool(s.cursor.pending_wrap) else null;
+        if (try wrapper.add(l, column)) |found| cursor = found;
     }
     try wrapper.finish();
 
@@ -267,10 +269,7 @@ pub fn resize(s: *Screen, cols: usize, rows: usize, marks: []const *usize) !void
     const lines = try allocLines(s.gpa, cols, rows);
     errdefer freeLines(s.gpa, lines);
     var history: History = .{ .limit = s.history.limit, .dropped = s.history.dropped };
-    errdefer {
-        history.clear(s.gpa);
-        history.rows.deinit(s.gpa);
-    }
+    errdefer history.deinit(s.gpa);
     for (all[0..top]) |r| try history.push(s.gpa, r);
     for (all[top..][0..@min(rows, all.len - top)], lines[0..@min(rows, all.len - top)]) |from, *to| {
         @memcpy(to.cells[0..from.cells.len], from.cells);
@@ -282,17 +281,15 @@ pub fn resize(s: *Screen, cols: usize, rows: usize, marks: []const *usize) !void
         const known = @min(i, starts.len - 1);
         mark.* = s.history.dropped + starts[known] + (i - known);
     }
-    s.history.clear(s.gpa);
-    s.history.rows.deinit(s.gpa);
+    s.history.deinit(s.gpa);
     s.history = history;
     freeLines(s.gpa, s.lines);
     s.lines = lines;
     s.cols = cols;
     s.cursor.x = cursor.?[0];
     s.cursor.y = cursor.?[1] - top;
-    s.cursor.pending_wrap = s.cursor.x == cols;
     s.clampCursors();
-    s.cursor.pending_wrap = s.cursor.pending_wrap or cursor.?[0] == cols;
+    s.cursor.pending_wrap = cursor.?[0] == cols;
 }
 
 const Wrapper = struct {

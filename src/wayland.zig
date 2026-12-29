@@ -111,7 +111,6 @@ pub const Window = struct {
     /// In 120ths.
     scale: u32 = 120,
     configured: bool = false,
-    closed: bool = false,
 
     /// Keys to repeat per second, after a delay in milliseconds.
     repeat_rate: u32 = 25,
@@ -148,9 +147,8 @@ pub const Window = struct {
             w.fractional_scale = try w.create(w.scale_manager, 1, .{w.surface});
             w.viewport = try w.create(w.viewporter, 1, .{w.surface});
         }
-        for ([_]Selection{ .clipboard, .primary }) |s| {
-            const state = &w.selections[@backingInt(s)];
-            if (state.manager != 0 and w.seat != 0) state.device = try w.create(state.manager, 1, .{w.seat});
+        for (&w.selections) |*s| {
+            if (s.manager != 0 and w.seat != 0) s.device = try w.create(s.manager, 1, .{w.seat});
         }
         try w.request(w.surface, 6, .{});
         while (!w.configured) try w.wait();

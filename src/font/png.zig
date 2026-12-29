@@ -94,29 +94,26 @@ pub fn decode(arena: Allocator, data: []const u8) Error!Image {
     var row = try arena.alloc(u8, row_bytes);
     var above = try arena.alloc(u8, row_bytes);
     @memset(above, 0);
+    const step = @max(1, depth / 8);
     for (0..height) |y| {
         const filter = inflate.reader.takeByte() catch return error.UnsupportedPng;
         inflate.reader.readSliceAll(row) catch return error.UnsupportedPng;
-        unfilter(filter, row, above, channels * @max(1, depth / 8));
+        unfilter(filter, row, above, channels * step);
         for (pixels[y * width ..][0..width], 0..) |*out, x| {
             const s = row[x * channels * depth / 8 ..];
-            // Only the high byte of each channel matters.
-            out.* = if (depth == 16) switch (channels) {
-                1 => .{ s[0], s[0], s[0], 255 },
-                2 => .{ s[0], s[0], s[0], s[2] },
-                3 => .{ s[0], s[2], s[4], 255 },
-                else => .{ s[0], s[2], s[4], s[6] },
-            } else switch (channels) {
+            // For 16-bit channels, only the high byte matters.
+            out.* = switch (channels) {
                 1 => blk: {
+                    if (depth == 16) break :blk .{ s[0], s[0], s[0], 255 };
                     const mask = (@as(u16, 1) << @intCast(depth)) - 1;
                     const v = s[0] >> @intCast(8 - depth - x * depth % 8) & @as(u8, @intCast(mask));
                     if (palette) |p| break :blk p[v];
                     const gray: u8 = @intCast(v * 255 / mask);
                     break :blk .{ gray, gray, gray, 255 };
                 },
-                2 => .{ s[0], s[0], s[0], s[1] },
-                3 => .{ s[0], s[1], s[2], 255 },
-                else => s[0..4].*,
+                2 => .{ s[0], s[0], s[0], s[step] },
+                3 => .{ s[0], s[step], s[2 * step], 255 },
+                else => .{ s[0], s[step], s[2 * step], s[3 * step] },
             };
         }
         std.mem.swap([]u8, &row, &above);

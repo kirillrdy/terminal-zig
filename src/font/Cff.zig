@@ -227,7 +227,7 @@ const Run = struct {
                     continue;
                 },
                 255 => {
-                    try r.push(@as(f32, @floatFromInt(@as(i32, @bitCast(code.u32At(i))))) / 65536);
+                    try r.push(code.fixedAt(i));
                     i += 4;
                     continue;
                 },
