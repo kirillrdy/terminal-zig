@@ -37,9 +37,6 @@ extern "c" fn CFRelease(object: Id) void;
 extern "c" fn CFDataGetBytePtr(data: Id) *const anyopaque;
 extern "c" fn CFRunLoopGetMain() Id;
 extern "c" fn CFRunLoopAddSource(loop: Id, source: Id, mode: Id) void;
-extern "c" fn CFRunLoopAddTimer(loop: Id, timer: Id, mode: Id) void;
-extern "c" fn CFRunLoopTimerCreate(allocator: ?Id, first: f64, interval: f64, flags: c_ulong, order: c_long, call: *const fn (Id, ?*anyopaque) callconv(.c) void, context: ?*anyopaque) ?Id;
-extern "c" fn CFRunLoopTimerInvalidate(timer: Id) void;
 extern "c" fn CFFileDescriptorCreate(allocator: ?Id, fd: c_int, close: u8, call: *const fn (Id, c_ulong, ?*anyopaque) callconv(.c) void, context: ?*anyopaque) ?Id;
 extern "c" fn CFFileDescriptorCreateRunLoopSource(allocator: ?Id, descriptor: Id, order: c_long) ?Id;
 extern "c" fn CFFileDescriptorEnableCallBacks(descriptor: Id, types: c_ulong) void;
@@ -78,35 +75,23 @@ pub fn explain(err: anyerror) ?[]const u8 {
 fn send(comptime Result: type, target: Id, comptime name: [:0]const u8, args: anytype) Result {
     // Only Intel has a separate function for results that do not fit in registers.
     const function: *const anyopaque = if (builtin.cpu.arch == .x86_64 and @sizeOf(Result) > 16) &objc_msgSend_stret else &objc_msgSend;
-    const s = sel_registerName(name);
-    const A = @TypeOf(args);
-    return switch (args.len) {
-        0 => @as(*const fn (Id, Sel) callconv(.c) Result, @ptrCast(@alignCast(function)))(target, s),
-        1 => @as(*const fn (Id, Sel, Arg(A, 0)) callconv(.c) Result, @ptrCast(@alignCast(function)))(target, s, args[0]),
-        2 => @as(*const fn (Id, Sel, Arg(A, 0), Arg(A, 1)) callconv(.c) Result, @ptrCast(@alignCast(function)))(target, s, args[0], args[1]),
-        3 => @as(*const fn (Id, Sel, Arg(A, 0), Arg(A, 1), Arg(A, 2)) callconv(.c) Result, @ptrCast(@alignCast(function)))(target, s, args[0], args[1], args[2]),
-        4 => @as(*const fn (Id, Sel, Arg(A, 0), Arg(A, 1), Arg(A, 2), Arg(A, 3)) callconv(.c) Result, @ptrCast(@alignCast(function)))(target, s, args[0], args[1], args[2], args[3]),
-        9 => @as(*const fn (Id, Sel, Arg(A, 0), Arg(A, 1), Arg(A, 2), Arg(A, 3), Arg(A, 4), Arg(A, 5), Arg(A, 6), Arg(A, 7), Arg(A, 8)) callconv(.c) Result, @ptrCast(@alignCast(function)))(target, s, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8]),
-        else => @compileError("unsupported number of arguments"),
-    };
-}
-
-fn Arg(comptime Args: type, comptime index: usize) type {
-    return @TypeOf(@as(Args, undefined)[index]);
+    const Args = @TypeOf(args);
+    comptime var types: [2 + args.len]type = undefined;
+    types[0..2].* = .{ Id, Sel };
+    inline for (0..args.len) |i| types[2 + i] = @TypeOf(@as(Args, undefined)[i]);
+    const Method = @Fn(&types, &@splat(.{}), Result, .{ .@"callconv" = .c });
+    return @call(.auto, @as(*const Method, @ptrCast(@alignCast(function))), .{ target, sel_registerName(name) } ++ args);
 }
 
 fn class(comptime name: [:0]const u8) Id {
     return objc_getClass(name) orelse @panic("AppKit lacks the class " ++ name);
 }
 
-fn string(text: [:0]const u8) Id {
-    return send(Id, class("NSString"), "stringWithUTF8String:", .{text.ptr});
-}
-
-/// For the caller to release. Null if the text is not UTF-8.
-fn newString(text: []const u8) ?Id {
+/// Null if the text is not UTF-8.
+fn string(text: []const u8) ?Id {
     const utf8: c_ulong = 4;
-    return send(?Id, send(Id, class("NSString"), "alloc", .{}), "initWithBytes:length:encoding:", .{ text.ptr, @as(c_ulong, text.len), utf8 });
+    const s = send(?Id, send(Id, class("NSString"), "alloc", .{}), "initWithBytes:length:encoding:", .{ text.ptr, @as(c_ulong, text.len), utf8 });
+    return send(Id, s orelse return null, "autorelease", .{});
 }
 
 pub const Buffer = struct {
@@ -149,6 +134,8 @@ pub const Window = struct {
     repeat_rate: u32 = 25,
     repeat_delay: u32 = 600,
 
+    /// Has what AppKit lends us until the next wait.
+    pool: ?*anyopaque,
     app: Id,
     window: Id,
     view: Id,
@@ -156,10 +143,11 @@ pub const Window = struct {
     /// Tells when the screen can take another frame. Before macOS 14 there is none.
     display_link: ?Id = null,
     is_frame_pending: bool = false,
-    tracking_timer: ?Id = null,
+    /// Kept by the run loop.
+    tracking_timer: Id = undefined,
     /// Collects the files which are waited for, and is watched by the run loop.
-    queue: posix.fd_t = -1,
-    descriptor: ?Id = null,
+    queue: posix.fd_t,
+    descriptor: Id,
     redraw: ?platform.Redraw = null,
     /// What went wrong while macOS was calling us.
     failure: ?anyerror = null,
@@ -171,7 +159,7 @@ pub const Window = struct {
     pub fn open(gpa: Allocator, _: *const std.process.Environ.Map, _: []const u8, width: u32, height: u32) !*Window {
         std.debug.assert(the_window == null);
         const pool = objc_autoreleasePoolPush();
-        defer objc_autoreleasePoolPop(pool);
+        errdefer objc_autoreleasePoolPop(pool);
         const app = send(?Id, class("NSApplication"), "sharedApplication", .{}) orelse return error.NoDisplay;
         if (send(?Id, class("NSScreen"), "mainScreen", .{}) == null) return error.NoDisplay;
         _ = send(bool, app, "setActivationPolicy:", .{@as(c_long, 0)});
@@ -193,7 +181,7 @@ pub const Window = struct {
         const window = send(Id, send(Id, class("NSWindow"), "alloc", .{}), "initWithContentRect:styleMask:backing:defer:", .{ frame, titled_closable_miniaturizable_resizable, @as(c_ulong, 2), false });
         const view = send(Id, send(Id, view_class, "alloc", .{}), "initWithFrame:", .{frame});
         const layer = send(Id, send(Id, class("CALayer"), "alloc", .{}), "init", .{});
-        w.* = .{ .gpa = gpa, .width = width, .height = height, .app = app, .window = window, .view = view, .layer = layer, .queue = queue, .descriptor = descriptor };
+        w.* = .{ .gpa = gpa, .width = width, .height = height, .pool = pool, .app = app, .window = window, .view = view, .layer = layer, .queue = queue, .descriptor = descriptor };
         the_window = w;
 
         send(void, layer, "setOpaque:", .{true});
@@ -223,16 +211,16 @@ pub const Window = struct {
         send(void, window, "makeKeyAndOrderFront:", .{@as(?Id, null)});
         send(void, app, "activateIgnoringOtherApps:", .{true});
 
+        const run_loop = send(Id, class("NSRunLoop"), "mainRunLoop", .{});
         if (send(bool, view, "respondsToSelector:", .{sel_registerName("displayLinkWithTarget:selector:")})) {
             const link = send(Id, send(Id, view, "displayLinkWithTarget:selector:", .{ view, sel_registerName("frameShown:") }), "retain", .{});
             send(void, link, "setPaused:", .{true});
-            send(void, link, "addToRunLoop:forMode:", .{ send(Id, class("NSRunLoop"), "mainRunLoop", .{}), NSRunLoopCommonModes });
+            send(void, link, "addToRunLoop:forMode:", .{ run_loop, NSRunLoopCommonModes });
             w.display_link = link;
         }
-        if (CFRunLoopTimerCreate(null, 0, 1.0 / 60.0, 0, 0, trackingTick, null)) |timer| {
-            CFRunLoopAddTimer(CFRunLoopGetMain(), timer, NSEventTrackingRunLoopMode);
-            w.tracking_timer = timer;
-        }
+        // Runs only while macOS keeps control, such as when the user drags an edge of the window.
+        w.tracking_timer = send(Id, class("NSTimer"), "timerWithTimeInterval:target:selector:userInfo:repeats:", .{ @as(f64, 1.0 / 60.0), view, sel_registerName("trackingTick:"), @as(?Id, null), true });
+        send(void, run_loop, "addTimer:forMode:", .{ w.tracking_timer, NSEventTrackingRunLoopMode });
         send(void, send(Id, class("NSDistributedNotificationCenter"), "defaultCenter", .{}), "addObserver:selector:name:object:", .{
             view, sel_registerName("layoutChanged:"), kTISNotifySelectedKeyboardInputSourceChanged, @as(?Id, null),
         });
@@ -252,18 +240,11 @@ pub const Window = struct {
     }
 
     pub fn close(w: *Window) void {
-        const pool = objc_autoreleasePoolPush();
-        defer objc_autoreleasePoolPop(pool);
         the_window = null;
         send(void, send(Id, class("NSDistributedNotificationCenter"), "defaultCenter", .{}), "removeObserver:", .{w.view});
-        if (w.tracking_timer) |timer| {
-            CFRunLoopTimerInvalidate(timer);
-            CFRelease(timer);
-        }
-        if (w.descriptor) |d| {
-            CFFileDescriptorInvalidate(d);
-            CFRelease(d);
-        }
+        send(void, w.tracking_timer, "invalidate", .{});
+        CFFileDescriptorInvalidate(w.descriptor);
+        CFRelease(w.descriptor);
         _ = std.c.close(w.queue);
         if (w.display_link) |link| {
             send(void, link, "invalidate", .{});
@@ -280,15 +261,12 @@ pub const Window = struct {
         for (w.events.items) |*event| if (event.* == .keymap) event.keymap.deinit();
         w.buffers.deinit(w.gpa);
         w.events.deinit(w.gpa);
+        objc_autoreleasePoolPop(w.pool);
         w.gpa.destroy(w);
     }
 
     pub fn setTitle(w: *Window, title: []const u8) !void {
-        const pool = objc_autoreleasePoolPush();
-        defer objc_autoreleasePoolPop(pool);
-        const text = newString(title) orelse return;
-        defer send(void, text, "release", .{});
-        send(void, w.window, "setTitle:", .{text});
+        send(void, w.window, "setTitle:", .{string(title) orelse return});
     }
 
     pub fn setCursor(w: *Window, cursor: Cursor) !void {
@@ -298,12 +276,8 @@ pub const Window = struct {
     }
 
     fn showCursor(w: *Window) void {
-        const pool = objc_autoreleasePoolPush();
-        defer objc_autoreleasePoolPop(pool);
-        const NSCursor = class("NSCursor");
         const cursor = switch (w.cursor) {
-            .pointer => send(Id, NSCursor, "pointingHandCursor", .{}),
-            .text => send(Id, NSCursor, "IBeamCursor", .{}),
+            inline else => |c| send(Id, class("NSCursor"), if (c == .pointer) "pointingHandCursor" else "IBeamCursor", .{}),
         };
         send(void, cursor, "set", .{});
     }
@@ -349,8 +323,6 @@ pub const Window = struct {
     }
 
     fn createBuffer(w: *Window, width: usize, height: usize) !*Buffer {
-        const pool = objc_autoreleasePoolPush();
-        defer objc_autoreleasePoolPop(pool);
         // Core Animation wants rows of a multiple of 64 bytes.
         const surface_width = std.mem.alignForward(usize, width, 16);
         const properties = send(Id, class("NSMutableDictionary"), "dictionary", .{});
@@ -385,8 +357,6 @@ pub const Window = struct {
 
     /// Shows a buffer, in which only some rows of pixels are new.
     pub fn present(w: *Window, b: *Buffer, _: usize, _: usize) !void {
-        const pool = objc_autoreleasePoolPush();
-        defer objc_autoreleasePoolPop(pool);
         // The renderer leaves out the opacity. It may also have drawn rows which are not new on
         // the screen, but were missing in this buffer.
         for (b.pixels()) |*p| p.* |= 0xFF000000;
@@ -412,8 +382,6 @@ pub const Window = struct {
 
     pub fn copy(w: *Window, which: Selection, text: []const u8) !void {
         if (which == .primary) return w.keep(which, try w.gpa.dupe(u8, text));
-        const pool = objc_autoreleasePoolPush();
-        defer objc_autoreleasePoolPop(pool);
         writeText(send(?Id, class("NSPasteboard"), "generalPasteboard", .{}) orelse return, text);
     }
 
@@ -430,8 +398,6 @@ pub const Window = struct {
     /// as if from another program, which is how Wayland does it.
     pub fn paste(w: *Window, which: Selection) !?posix.fd_t {
         if (which == .clipboard) {
-            const pool = objc_autoreleasePoolPush();
-            defer objc_autoreleasePoolPop(pool);
             const board = send(?Id, class("NSPasteboard"), "generalPasteboard", .{}) orelse return null;
             w.keep(which, try readText(w.gpa, board) orelse return null);
         }
@@ -452,8 +418,8 @@ pub const Window = struct {
     /// Waits for one of the files, and adds what happened to the window to `events`. The first
     /// file is for the window to choose, but it needs none here.
     pub fn waitForEvents(w: *Window, polls: []posix.pollfd, timeout_ms: i32, redraw: platform.Redraw) !void {
-        const pool = objc_autoreleasePoolPush();
-        defer objc_autoreleasePoolPop(pool);
+        objc_autoreleasePoolPop(w.pool);
+        w.pool = objc_autoreleasePoolPush();
         w.redraw = redraw;
         defer w.redraw = null;
         polls[0] = .{ .fd = -1, .events = 0 };
@@ -466,7 +432,7 @@ pub const Window = struct {
                 if (p.events & posix.POLL.IN != 0) try w.watch(p.fd, std.c.EVFILT.READ);
                 if (p.events & posix.POLL.OUT != 0) try w.watch(p.fd, std.c.EVFILT.WRITE);
             };
-            CFFileDescriptorEnableCallBacks(w.descriptor.?, 1);
+            CFFileDescriptorEnableCallBacks(w.descriptor, 1);
             until = if (timeout_ms < 0)
                 send(Id, NSDate, "distantFuture", .{})
             else
@@ -516,6 +482,8 @@ pub const Window = struct {
     fn drawNow(w: *Window) void {
         const redraw = w.redraw orelse return;
         if (w.failure != null) return;
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         redraw.call(redraw.context) catch |err| {
             w.failure = err;
         };
@@ -569,8 +537,7 @@ fn readText(gpa: Allocator, board: Id) Allocator.Error!?[]u8 {
 }
 
 fn writeText(board: Id, text: []const u8) void {
-    const own = newString(text) orelse return;
-    defer send(void, own, "release", .{});
+    const own = string(text) orelse return;
     _ = send(c_long, board, "clearContents", .{});
     _ = send(bool, board, "setString:forType:", .{ own, string(text_type) });
 }
@@ -725,16 +692,7 @@ test currentKeymap {
 }
 
 fn woken(_: Id, _: c_ulong, _: ?*anyopaque) callconv(.c) void {
-    const pool = objc_autoreleasePoolPush();
-    defer objc_autoreleasePoolPop(pool);
     if (the_window) |w| w.interrupt();
-}
-
-/// Called only while macOS keeps control, such as when the user drags an edge of the window.
-fn trackingTick(_: Id, _: ?*anyopaque) callconv(.c) void {
-    const pool = objc_autoreleasePoolPush();
-    defer objc_autoreleasePoolPop(pool);
-    if (the_window) |w| w.drawNow();
 }
 
 fn addMenu(app: Id) void {
@@ -772,33 +730,34 @@ fn viewClass() !Id {
     inline for (.{
         .{ "isFlipped", &yes, "B@:" },
         .{ "acceptsFirstResponder", &yes, "B@:" },
-        .{ "mouseMoved:", &methods.pointerMoved, "v@:@" },
-        .{ "mouseDragged:", &methods.pointerMoved, "v@:@" },
-        .{ "rightMouseDragged:", &methods.pointerMoved, "v@:@" },
-        .{ "otherMouseDragged:", &methods.pointerMoved, "v@:@" },
-        .{ "mouseEntered:", &methods.pointerEntered, "v@:@" },
-        .{ "mouseExited:", &methods.pointerLeft, "v@:@" },
-        .{ "cursorUpdate:", &methods.cursorUpdate, "v@:@" },
-        .{ "mouseDown:", &methods.buttonPressed, "v@:@" },
-        .{ "rightMouseDown:", &methods.buttonPressed, "v@:@" },
-        .{ "otherMouseDown:", &methods.buttonPressed, "v@:@" },
-        .{ "mouseUp:", &methods.buttonReleased, "v@:@" },
-        .{ "rightMouseUp:", &methods.buttonReleased, "v@:@" },
-        .{ "otherMouseUp:", &methods.buttonReleased, "v@:@" },
-        .{ "scrollWheel:", &methods.scrolled, "v@:@" },
-        .{ "performKeyEquivalent:", &methods.keyEquivalent, "B@:@" },
-        .{ "keyDown:", &methods.keyPressed, "v@:@" },
-        .{ "keyUp:", &methods.keyReleased, "v@:@" },
-        .{ "flagsChanged:", &methods.flagsChanged, "v@:@" },
-        .{ "layoutChanged:", &methods.layoutChanged, "v@:@" },
-        .{ "frameShown:", &methods.frameShown, "v@:@" },
-        .{ "windowDidResize:", &methods.measure, "v@:@" },
-        .{ "windowDidChangeBackingProperties:", &methods.measure, "v@:@" },
-        .{ "windowDidBecomeKey:", &methods.keyboardEntered, "v@:@" },
-        .{ "windowDidResignKey:", &methods.keyboardLeft, "v@:@" },
-        .{ "windowShouldClose:", &methods.shouldClose, "B@:@" },
-    }) |method| {
-        if (!class_addMethod(c, sel_registerName(method[0]), method[1], method[2])) return error.OutOfMemory;
+        .{ "performKeyEquivalent:", &keyEquivalent, "B@:@" },
+        .{ "windowShouldClose:", &shouldClose, "B@:@" },
+        .{ "mouseMoved:", method(Window.pointerMoved), "v@:@" },
+        .{ "mouseDragged:", method(Window.pointerMoved), "v@:@" },
+        .{ "rightMouseDragged:", method(Window.pointerMoved), "v@:@" },
+        .{ "otherMouseDragged:", method(Window.pointerMoved), "v@:@" },
+        .{ "mouseEntered:", method(methods.pointerEntered), "v@:@" },
+        .{ "mouseExited:", method(methods.pointerLeft), "v@:@" },
+        .{ "cursorUpdate:", method(methods.cursorUpdate), "v@:@" },
+        .{ "mouseDown:", method(methods.buttonPressed), "v@:@" },
+        .{ "rightMouseDown:", method(methods.buttonPressed), "v@:@" },
+        .{ "otherMouseDown:", method(methods.buttonPressed), "v@:@" },
+        .{ "mouseUp:", method(methods.buttonReleased), "v@:@" },
+        .{ "rightMouseUp:", method(methods.buttonReleased), "v@:@" },
+        .{ "otherMouseUp:", method(methods.buttonReleased), "v@:@" },
+        .{ "scrollWheel:", method(methods.scrolled), "v@:@" },
+        .{ "keyDown:", method(methods.keyPressed), "v@:@" },
+        .{ "keyUp:", method(methods.keyReleased), "v@:@" },
+        .{ "flagsChanged:", method(methods.flagsChanged), "v@:@" },
+        .{ "layoutChanged:", method(methods.layoutChanged), "v@:@" },
+        .{ "frameShown:", method(methods.frameShown), "v@:@" },
+        .{ "trackingTick:", method(methods.trackingTick), "v@:@" },
+        .{ "windowDidResize:", method(methods.measure), "v@:@" },
+        .{ "windowDidChangeBackingProperties:", method(methods.measure), "v@:@" },
+        .{ "windowDidBecomeKey:", method(methods.keyboardEntered), "v@:@" },
+        .{ "windowDidResignKey:", method(methods.keyboardLeft), "v@:@" },
+    }) |m| {
+        if (!class_addMethod(c, sel_registerName(m[0]), m[1], m[2])) return error.OutOfMemory;
     }
     objc_registerClassPair(c);
     return c;
@@ -808,45 +767,60 @@ fn yes(_: Id, _: Sel) callconv(.c) bool {
     return true;
 }
 
-const methods = struct {
-    fn pointerMoved(_: Id, _: Sel, event: Id) callconv(.c) void {
-        if (the_window) |w| w.pointerMoved(event);
-    }
+/// AppKit would use some keys itself, such as control and tab, or beep.
+fn keyEquivalent(_: Id, _: Sel, event: Id) callconv(.c) bool {
+    const key_down = 10;
+    const flags = send(c_ulong, event, "modifierFlags", .{});
+    if (send(c_ulong, event, "type", .{}) != key_down or flags & Flag.control == 0 or flags & Flag.command != 0) return false;
+    if (the_window) |w| methods.keyPressed(w, event);
+    return true;
+}
 
-    fn pointerEntered(_: Id, _: Sel, event: Id) callconv(.c) void {
-        const w = the_window orelse return;
+fn shouldClose(_: Id, _: Sel, _: Id) callconv(.c) bool {
+    if (the_window) |w| w.emit(.close);
+    return false;
+}
+
+/// Lets Objective-C call a function with the window.
+fn method(comptime function: fn (*Window, Id) void) *const anyopaque {
+    return &struct {
+        fn call(_: Id, _: Sel, argument: Id) callconv(.c) void {
+            if (the_window) |w| function(w, argument);
+        }
+    }.call;
+}
+
+const methods = struct {
+    fn pointerEntered(w: *Window, event: Id) void {
         w.pointer_inside = true;
         w.pointerMoved(event);
     }
 
-    fn pointerLeft(_: Id, _: Sel, _: Id) callconv(.c) void {
-        const w = the_window orelse return;
+    fn pointerLeft(w: *Window, _: Id) void {
         w.pointer_inside = false;
         w.emit(.pointer_left);
     }
 
-    fn cursorUpdate(_: Id, _: Sel, _: Id) callconv(.c) void {
-        if (the_window) |w| w.showCursor();
+    fn cursorUpdate(w: *Window, _: Id) void {
+        w.showCursor();
     }
 
-    fn buttonPressed(_: Id, _: Sel, event: Id) callconv(.c) void {
-        buttonChanged(event, true);
+    fn buttonPressed(w: *Window, event: Id) void {
+        buttonChanged(w, event, true);
     }
 
-    fn buttonReleased(_: Id, _: Sel, event: Id) callconv(.c) void {
-        buttonChanged(event, false);
+    fn buttonReleased(w: *Window, event: Id) void {
+        buttonChanged(w, event, false);
     }
 
-    fn buttonChanged(event: Id, pressed: bool) void {
-        const w = the_window orelse return;
+    fn buttonChanged(w: *Window, event: Id, pressed: bool) void {
         w.pointerMoved(event);
         // Both systems count left, right, middle, back and forward.
         const number: u32 = @intCast(std.math.clamp(send(c_long, event, "buttonNumber", .{}), 0, 31));
         w.emit(.{ .button = .{ .code = 0x110 + number, .pressed = pressed } });
     }
 
-    fn scrolled(_: Id, _: Sel, event: Id) callconv(.c) void {
-        const w = the_window orelse return;
+    fn scrolled(w: *Window, event: Id) void {
         const distance: f32 = @floatCast(-send(f64, event, "scrollingDeltaY", .{}));
         if (distance == 0) return;
         if (send(bool, event, "hasPreciseScrollingDeltas", .{})) {
@@ -857,30 +831,18 @@ const methods = struct {
         }
     }
 
-    /// AppKit would use some keys itself, such as control and tab, or beep.
-    fn keyEquivalent(self: Id, selector: Sel, event: Id) callconv(.c) bool {
-        const key_down = 10;
-        const flags = send(c_ulong, event, "modifierFlags", .{});
-        if (send(c_ulong, event, "type", .{}) != key_down or flags & Flag.control == 0 or flags & Flag.command != 0) return false;
-        keyPressed(self, selector, event);
-        return true;
-    }
-
-    fn keyPressed(_: Id, _: Sel, event: Id) callconv(.c) void {
-        const w = the_window orelse return;
+    fn keyPressed(w: *Window, event: Id) void {
         // The terminal repeats keys itself.
         if (send(bool, event, "isARepeat", .{})) return;
         w.setModifiers(send(c_ulong, event, "modifierFlags", .{}));
         w.emit(.{ .key = .{ .code = send(c_ushort, event, "keyCode", .{}), .pressed = true } });
     }
 
-    fn keyReleased(_: Id, _: Sel, event: Id) callconv(.c) void {
-        const w = the_window orelse return;
+    fn keyReleased(w: *Window, event: Id) void {
         w.emit(.{ .key = .{ .code = send(c_ushort, event, "keyCode", .{}), .pressed = false } });
     }
 
-    fn flagsChanged(_: Id, _: Sel, event: Id) callconv(.c) void {
-        const w = the_window orelse return;
+    fn flagsChanged(w: *Window, event: Id) void {
         const flags = send(c_ulong, event, "modifierFlags", .{});
         const code = send(c_ushort, event, "keyCode", .{});
         const mask: ?c_ulong = switch (code) {
@@ -899,36 +861,32 @@ const methods = struct {
         w.setModifiers(flags);
     }
 
-    fn layoutChanged(_: Id, _: Sel, _: Id) callconv(.c) void {
-        const w = the_window orelse return;
+    fn layoutChanged(w: *Window, _: Id) void {
         w.readLayout();
         w.interrupt();
     }
 
-    fn keyboardEntered(_: Id, _: Sel, _: Id) callconv(.c) void {
-        if (the_window) |w| w.emit(.{ .focus = true });
+    fn keyboardEntered(w: *Window, _: Id) void {
+        w.emit(.{ .focus = true });
     }
 
-    fn keyboardLeft(_: Id, _: Sel, _: Id) callconv(.c) void {
-        const w = the_window orelse return;
+    fn keyboardLeft(w: *Window, _: Id) void {
         w.emit(.{ .focus = false });
         w.setModifiers(0);
     }
 
-    fn frameShown(_: Id, _: Sel, link: Id) callconv(.c) void {
-        const w = the_window orelse return;
+    fn frameShown(w: *Window, link: Id) void {
         send(void, link, "setPaused:", .{true});
         w.is_frame_pending = false;
         w.emit(.frame);
         w.interrupt();
     }
 
-    fn measure(_: Id, _: Sel, _: Id) callconv(.c) void {
-        if (the_window) |w| w.measure();
+    fn measure(w: *Window, _: Id) void {
+        w.measure();
     }
 
-    fn shouldClose(_: Id, _: Sel, _: Id) callconv(.c) bool {
-        if (the_window) |w| w.emit(.close);
-        return false;
+    fn trackingTick(w: *Window, _: Id) void {
+        w.drawNow();
     }
 };
