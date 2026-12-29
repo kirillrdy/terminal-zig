@@ -195,8 +195,9 @@ pub const Bar = struct {
     }
 };
 
-pub fn barHeight(r: *const Renderer) usize {
-    return r.library.metrics.height + 4 * r.padding;
+/// Half of the padding is above the tabs, and half below.
+pub fn barHeight(r: *const Renderer, tab_height: usize) usize {
+    return @max(tab_height, r.library.metrics.height) + r.padding;
 }
 
 pub fn barLayout(r: *const Renderer, width: usize, count: usize) Bar {
@@ -241,8 +242,8 @@ fn drawBar(r: *Renderer, t: *const Terminal, b: *Buffer, bar: Bar, view: View) !
     const canvas: Canvas = .{ .pixels = b.pixels(), .stride = b.stride(), .width = b.width, .top = 0, .bottom = @min(bar.height, b.height) };
     const background = mix(t.colors.bg, t.colors.fg, 14);
     canvas.fill(0, 0, b.width, bar.height, background);
-    const top = bar.padding;
-    const bottom = bar.height - bar.padding;
+    const top = bar.padding / 2;
+    const bottom = bar.height - (bar.padding - top);
     const text_top = (bar.height - metrics.height) / 2;
     const cols = bar.titleCols();
 
@@ -605,7 +606,7 @@ test layOutTitle {
 
 test Bar {
     for ([_]usize{ 1, 2, 3, 7, 30, 500 }) |count| for ([_]usize{ 0, 3, 40, 801 }) |width| {
-        const bar: Bar = .{ .width = width, .height = 37, .padding = 5, .cell = .{ 10, 21 }, .count = count };
+        const bar: Bar = .{ .width = width, .height = 29, .padding = 5, .cell = .{ 10, 21 }, .count = count };
         for (0..width) |x| {
             const target = bar.at(x);
             try std.testing.expect(target.tab == 0 or x >= bar.start(target.tab));

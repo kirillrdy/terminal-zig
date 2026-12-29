@@ -14,6 +14,7 @@ pub const emoji_fonts = [_][]const u8{ "noto color emoji", "apple color emoji" }
 pub const columns = 100;
 pub const rows = 30;
 pub const padding = 4; // logical pixels
+pub const tab_height = 24; // logical pixels, as macOS has it; more if the font needs it
 pub const scrollback = 10_000; // lines
 pub const lines_per_wheel_click = 3;
 

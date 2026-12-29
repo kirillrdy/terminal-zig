@@ -136,7 +136,7 @@ fn gridSize(app: *App) [2]usize {
     const scale = app.window.scale;
     app.library.setSize(pixelsFromPoints(app.font_size, scale));
     app.renderer.padding = config.padding * scale / 120;
-    app.renderer.bar_height = if (app.tabs.items.len > 1) app.renderer.barHeight() else 0;
+    app.renderer.bar_height = if (app.tabs.items.len > 1) app.renderer.barHeight(config.tab_height * scale / 120) else 0;
     const width, const height = app.window.pixelSize();
     const metrics = app.library.metrics;
     return .{
