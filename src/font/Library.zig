@@ -230,7 +230,9 @@ fn load(lib: *Library, i: usize) ?*Face {
         f.face = .failed;
         // Stays mapped until exit.
         const file = map(f.path) orelse return null;
-        f.face = .{ .loaded = Face.init(file, f.member, @floatFromInt(f.weight)) catch return null };
+        // Not directly into the union, which would count as loaded even after an error.
+        const face = Face.init(file, f.member, @floatFromInt(f.weight)) catch return null;
+        f.face = .{ .loaded = face };
     }
     return if (f.face == .loaded) &f.face.loaded else null;
 }
@@ -372,4 +374,19 @@ fn drawPicture(lib: *Library, tmp: Allocator, data: []const u8, wide: bool) !Gly
         .width = width,
         .height = height,
     } };
+}
+
+test load {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad.ttf", .data = "not a font" });
+    const path = try std.fmt.allocPrintSentinel(gpa, ".zig-cache/tmp/{s}/bad.ttf", .{tmp.sub_path}, 0);
+    defer gpa.free(path);
+
+    var lib: Library = .{ .gpa = gpa, .io = std.testing.io, .arena = .init(gpa), .glyph_arena = .init(gpa), .family = "" };
+    defer lib.deinit();
+    try lib.fonts.append(gpa, .{ .path = path, .member = 0, .family = "", .weight = 400, .italic = false });
+    // It stays unusable when it is tried again.
+    for (0..2) |_| try std.testing.expectEqual(null, lib.load(0));
 }
